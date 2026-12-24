@@ -6,19 +6,9 @@
 
 ---
 
-## 为什么值得用纯 C 重写？
 
-- **真正零依赖**：不要求安装 Python，也不打包任何第三方 DLL 或几 MB 的 `sqlite3.c`——直接通过 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 安全调用 Windows 10/11 系统自带的 **`winsqlite3.dll`**、**Winsock2** 与 **WinHTTP**。
-- **单文件极小体积**：MinGW-w64 `-O2 -static -s` 编译后仅 **约 70 KB**，下载即双击运行。
-- **更稳的底层安全边界**：
-  - 全程严格 `UTF-8 ↔ UTF-16` 宽字符路径处理，兼容中文用户名与空格路径（含完整 URI 百分号编码）。
-  - 优雅退出使用原生 `EnumWindows` + `WM_CLOSE` 让 `AMPLibraryAgent` 落盘 WAL，再通过 `Toolhelp32` 清理残留进程。
-  - 编译开启 `-std=c11 -Wall -Wextra -Wpedantic -Werror`，零警告。
-  - 自带双击驻留检测（`GetConsoleProcessList`）：直接双击 `.exe` 会在结束后等待按回车；命令行调用则立刻退出。
 
----
-
-## 故障根因速览
+## 修复思路
 
 这不是磁盘被清理，而是 **Apple Music Windows 版（`AppleInc.AppleMusicWin`）的 SQLite 状态死锁机制**叠加网络/代理环境波动：
 
