@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  build-mingw:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure and build with CMake (MinGW/GCC)
+        run: |
+          cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+
+      - name: Run C unit and CLI smoke tests (MinGW/GCC)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Check binary imports (zero external DLL dependencies)
+        shell: pwsh
+        run: |
+          $exe = "build/am-artwork-reviver.exe"
+          $size = (Get-Item $exe).Length
+          Write-Host "Binary size: $([math]::Round($size / 1KB, 1)) KB"
+          objdump -p $exe | Select-String "DLL Name:"
+
+      - name: Upload standalone executable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: am-artwork-reviver-windows-x64
+          path: build/am-artwork-reviver.exe
+
+  build-msvc:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure and build with CMake (MSVC)
+        run: |
+          cmake -S . -B build-msvc
+          cmake --build build-msvc --config Release
+
+      - name: Run C unit and CLI smoke tests (MSVC)
+        run: ctest --test-dir build-msvc -C Release --output-on-failure

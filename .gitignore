@@ -1,0 +1,27 @@
+# Build outputs
+build/
+build-*/
+out/
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# Local databases & backups (never commit user library data)
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.bak-*
+
+# Local study notes
+notes/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
