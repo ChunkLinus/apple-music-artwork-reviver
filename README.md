@@ -1,129 +1,132 @@
-# Apple Music Artwork Reviver (Windows · Pure C11)
+# Apple Music Artwork Reviver
 
-**纯 C11 编写、零第三方依赖、单文件绿色 `.exe`：无损诊断并修复 Windows 微软商店版 Apple Music 专辑封面大面积变灰 / 永久丢失问题。**
+一个用来排查和修复 Windows 版 Apple Music（微软商店版 `AppleInc.AppleMusicWin`）专辑封面变灰、一直加载不出来的小工具。
 
-[English README](README.en.md) · [技术复盘 (Postmortem)](docs/POSTMORTEM.md) · [网络与代理防复发指南](docs/NETWORK_GUIDE.md)
-
----
-
-## v2.1 新特性
-
-- **受控并发直下回填（彻底解决 `CloudToken` 大库复发）**：苹果 `AMPLibraryAgent.exe` 会将全部 `CloudToken` 塞进单次巨型 DAAP POST 请求并以硬编码 `1000` 并发拉图，导致大库大量复发 `status = 5`（下架/跨区老歌更会被直接判死刑）。新版工具内置 **12 线程（可配 `1..32`）WinHTTP 直下引擎**（自动展开 `{w}x{h}` 模板 URL、直拼路径型 `CloudToken`），计算大写 SHA-256（系统 `bcrypt.dll`）、解析 JPEG/PNG 尺寸，原子写入 `artwork/` 并每 50 张事务提交回 `cache_items (status = 1)`；极少数非路径 token（如用户自传 64 位 hex、`rt.*`）与 CDN 失败项自动回退原生 `5 -> 2`。
-- **只读扫描 `Library.musicdb` 缺失 token 专辑**：部分专辑因版权方换源重新上架，苹果云端会丢失 `cloud-artwork-token`（在 `artwork.sqlite` 里完全无记录）。工具**严格只读**解密解析 `Library.musicdb`，精准区分「换源可恢复」与「已彻底下架」两类专辑并给出恢复方案，绝不修改主资料库。
-- **可选高清封面导出（双击交互询问 + `missing --export`）**：双击运行结束后若发现换源丢失封面专辑，会主动询问是否将 `1200x1200` 高清封面导出到 `MissingArtwork\` 目录（含 `README_MISSING_COVERS.txt` 说明与逐张 `[OK]`/`[FAIL]` 结果），方便保留播放次数手动右键「属性 → 插图」替换。
-- **诊断增强**：`diagnose` 新增 `librarydaap.itunes.apple.com` Fake-IP DNS 检测、`{w}x{h}` 模板 URL 展开抽检，以及只读 `Library.musicdb` 缺失封面汇总。
+[English](README.en.md) · [排查与原理记录](docs/POSTMORTEM.md) · [代理环境配置参考](docs/NETWORK_GUIDE.md)
 
 ---
 
-## 为什么值得用纯 C 编写？
+## 这个工具能做什么
 
-- **真正零依赖**：不要求安装 Python，也不打包任何第三方 DLL 或几 MB 的 `sqlite3.c`——直接安全调用 Windows 10/11 系统自带的 **`winsqlite3.dll`**、**`bcrypt.dll`**、**Winsock2** 与 **WinHTTP**（含内置纯 C RFC 1950/1951 zlib 解压器）。
-- **单文件极小体积**：MinGW-w64 `-O2 -static -s` 编译后仅 **约 100 KB**，下载即双击运行。
-- **更稳的底层安全边界**：
-  - 全程严格 `UTF-8 ↔ UTF-16` 宽字符路径处理，兼容中文用户名与空格路径（含完整 URI 百分号编码）。
-  - 优雅退出使用原生 `EnumWindows` + `WM_CLOSE` 让 `AMPLibraryAgent` 落盘 WAL，再通过 `Toolhelp32` 清理残留进程。
-  - 编译开启 `-std=c11 -Wall -Wextra -Wpedantic -Werror`，零警告。
-  - 自带双击驻留检测（`GetConsoleProcessList`）：直接双击 `.exe` 会在结束后交互询问导出（如有）并等待按回车；命令行调用则不阻塞立刻退出。
+Windows 版 Apple Music 封面变灰，常见有三种情况，这个工具分别对应处理：
 
-## 修复思路
+1. **修复 `artwork.sqlite` 里卡住的封面（`status = 5` / `2`）**
+   - 备份 `artwork.sqlite`（含 `-wal` / `-shm`），优先通过受控并发（默认 12 线程）直接从苹果图片 CDN 下载封面并写回本地缓存目录和数据库，尽量绕开大曲库下客户端高并发请求容易重新失败的问题。
+   - 对于无法直接拼接 CDN 地址的记录（比如用户自传封面的 64 位 hash、`rt.*` 或直连下载失败的条目），退回把 `status = 5` 改成 `2`，交给 Apple Music 启动后自行重试。
+   - 顺带清理已删曲目遗留的孤儿失败记录（`item_to_artwork` 里已无引用的 `status IN (2, 5)` 条目）。
+   - 已正常缓存的 `status = 1` 记录和磁盘图片文件不会主动删除。
 
-这不是磁盘被清理，而是 **Apple Music Windows 版（`AppleInc.AppleMusicWin`）的 SQLite 状态死锁机制**叠加网络/代理环境波动：
+2. **只读排查 `Library.musicdb` 里缺失封面元数据的专辑**
+   - 有些灰封面在 `artwork.sqlite` 里根本没有记录（常见于版权方换源重新上架或曲目下架，云端丢失了 `cloud-artwork-token`）。
+   - 工具会**只读**解析 `Library.musicdb`，把这类专辑按「换源后仍有目录 ID」和「已下架/无目录 ID」分别列出来。
+   - 对于还能查到目录 ID 的专辑，支持通过 iTunes Lookup 接口批量导出封面图片到 `MissingArtwork\` 目录（附带说明文件），方便保留播放次数手动右键「属性 → 插图」添加，或者直接在客户端删掉专辑重新添加。
 
-1. `artwork.sqlite` 的 `cache_items.status` 枚举：
-   - `1 = Cached`（已缓存）
-   - `2 = InProgress`（启动时**会自动重试**）
-   - `3 = Missing`
-   - `4 = Groomable`
-   - `5 = Error`（**永不自动重试**）
-2. 常见诱因：Clash/Mihomo 开启 `fake-ip` 时漏掉了 `+.mzstatic.com`（解析出 `198.18.x.x`），或使用系统代理（`127.0.0.1`）时未开启 Apple Music 的 UWP 回环豁免。
-3. **隐藏衍生坑**：删歌后可能遗留没有 `item_to_artwork` 引用的 `status IN (2, 5)` 孤儿记录，导致每次启动后台报 `no ref items! (status:-50)`。
+3. **只读诊断（`diagnose`）**
+   - 查看 `artwork.sqlite` 各类状态统计和磁盘缓存大小。
+   - 检查 `is1-ssl.mzstatic.com`、`itunes.apple.com`、`librarydaap.itunes.apple.com` 是否解析到了代理 Fake-IP（`198.18.x.x`）。
+   - 检查微软商店版 Apple Music 是否开启了 UWP 回环豁免，可选抽检几条 CDN 链接能否正常返回 `HTTP 200`，并汇总 `Library.musicdb` 缺失情况。
 
-### 真实实测案例（脱敏）
+### 它做不到的事情
 
-| 指标 | 修复前 | 修复后（25 秒实测） |
-| :--- | :---: | :---: |
-| `status = 1 (Cached)` 已缓存封面 | `3,600`（836 MB 原样保留） | `4,498` |
-| `status = 5 (Error)` 死锁封面 | `902`（影响 `2,278` 首歌，占全库 `34.6%`） | `0` |
-| 已删曲目孤儿残留（`status:-50`） | `5` | `0` |
-| `PRAGMA integrity_check` | `ok` | `ok` |
+- **不会修改 `Library.musicdb`**：主资料库带加密且结构复杂，改动风险高，因此换源丢失封面的专辑不会自动修复，只能手动换图或重新添加。
+- **无法找回彻底下架的封面**：如果曲目已下架且没有可用的目录 ID，或者 iTunes 商店接口查不到对应记录，导出阶段会跳过或标为失败。
+- **依赖当前网络能访问苹果服务器**：如果本机代理或 DNS 本身连不上 `is1-ssl.mzstatic.com` / `itunes.apple.com`，下载与导出会失败，建议先运行 `diagnose` 检查网络。
 
 ---
 
-## 快速开始
+## 基本原理
+
+Apple Music 的本地封面缓存由资料库目录下的 `artwork.sqlite` 和 `artwork/` 文件夹管理：
+
+- `cache_items.status` 常见状态值：`1 = Cached`（已缓存）、`2 = InProgress`（启动时客户端会尝试重新下载）、`3 = Missing`、`4 = Groomable`、`5 = Error`（**客户端不会自动重试**）。
+- 网络波动、代理 Fake-IP 映射失效或 UWP 无法访问本机代理端口时，拉图失败会被记成 `status = 5`，之后即使网络恢复也一直保持灰色。
+- 曲库较大时，即便把 `status = 5` 改回 `2`，`AMPLibraryAgent.exe` 也会把所有待拉取的 `CloudToken` 一次性发往 `cloud-artwork-info` 并发起高并发下载，容易再次超时写回 `status = 5`。因此新版默认改为先由工具限速直连拉取，拉不到的再交给客户端。
+- 另一小部分封面缺失是因为 `Library.musicdb` 中曲目丢失了 `cloud-artwork-token`，客户端压根不会为它们创建 `artwork.sqlite` 映射。
+
+更详细的排查过程见 [docs/POSTMORTEM.md](docs/POSTMORTEM.md)。
+
+---
+
+## 使用方法
 
 ### 方式一：直接双击运行
 
-直接双击编译好的 **`am-artwork-reviver.exe`**：
-1. 自动读取 `artwork.sqlite` 统计当前状态；
-2. 仅当存在死锁（`status = 5`）或死孤儿残留时：优雅关闭 Apple Music → 备份数据库（含 `-wal` / `-shm`，自动轮转保留最近 3 份）→ 解锁并清理 → `PRAGMA integrity_check` 校验；
-3. 自动拉起 Apple Music 并实时监控最多 30 秒的恢复进度。
+在 [Releases](../../releases) 下载 `am-artwork-reviver.exe` 后直接双击：
+
+1. 自动定位默认资料库里的 `artwork.sqlite` 并打印当前统计；
+2. 如果检测到 `status = 5` 或待处理条目：关闭 Apple Music → 备份数据库（默认轮转保留最近 3 份）→ 限速直连拉取封面 → 剩余条目改回 `status = 2` 并清理孤儿记录 → 校验数据库完整性 → 启动 Apple Music；
+3. 结束后只读扫描 `Library.musicdb`，若发现缺少封面元数据的专辑会列出原因和清单，并询问是否导出可找回的封面图片（输入 `y` 回车导出，直接回车跳过）。
 
 ### 方式二：命令行使用
 
 ```powershell
-# 1. 只读全面诊断（数据库 + Fake-IP DNS + UWP 回环豁免 + Library.musicdb 缺失检测）
-.\build\am-artwork-reviver.exe diagnose
+# 1. 只读诊断（数据库状态 + DNS Fake-IP + UWP 回环 + Library.musicdb 汇总）
+.\am-artwork-reviver.exe diagnose
 
-# 额外使用 WinHTTP 抽检 5 条直链封面是否 HTTP 200（自动展开 {w}x{h}，可选 --json）
-.\build\am-artwork-reviver.exe diagnose --check-urls 5 --json
+# 额外抽检 5 条封面链接是否可达（支持 --json 输出）
+.\am-artwork-reviver.exe diagnose --check-urls 5 --json
 
-# 2. 演练模式（只看不改）
-.\build\am-artwork-reviver.exe repair --dry-run
+# 2. 演练模式（只读检查，不关软件、不改文件）
+.\am-artwork-reviver.exe repair --dry-run
 
-# 3. 执行无损修复（默认直下回填，支持 --concurrency 12 / --unlock-only / --no-launch / --no-musicdb / --keep-backups 5）
-.\build\am-artwork-reviver.exe repair
+# 3. 执行修复（可调并发数 --concurrency 1..32，或 --unlock-only 仅改状态不直连下载）
+.\am-artwork-reviver.exe repair
+.\am-artwork-reviver.exe repair --concurrency 8
+.\am-artwork-reviver.exe repair --unlock-only
 
-# 4. 查看缺失 cloud-artwork-token 的专辑并可选导出高清封面（支持 --out-dir / --country us / --json）
-.\build\am-artwork-reviver.exe missing
-.\build\am-artwork-reviver.exe missing --export
+# 4. 单独查看或导出 Library.musicdb 中缺失封面元数据的专辑
+.\am-artwork-reviver.exe missing
+.\am-artwork-reviver.exe missing --export
+.\am-artwork-reviver.exe missing --export --out-dir D:\Covers --country us
 
-# 5. 查看或回滚备份
-.\build\am-artwork-reviver.exe backups
-.\build\am-artwork-reviver.exe restore --dry-run
-.\build\am-artwork-reviver.exe restore
+# 5. 查看历史备份或回滚
+.\am-artwork-reviver.exe backups
+.\am-artwork-reviver.exe restore --dry-run
+.\am-artwork-reviver.exe restore
 
-# 查看版本与系统 winsqlite3 运行时版本
-.\build\am-artwork-reviver.exe --version
+# 查看全部参数或版本信息
+.\am-artwork-reviver.exe --help
+.\am-artwork-reviver.exe --version
 ```
 
 ---
 
-## 从源码编译与测试
+## 从源码编译
 
-支持 **MinGW-w64 (GCC)** + `Make` 或 `CMake`，也支持 **MSVC**：
+需要 Windows 10/11 环境及 **MinGW-w64 (GCC)** 或 **MSVC**（链接系统自带的 `winsqlite3.dll`、`bcrypt.dll`、WinHTTP、Winsock2）：
 
 ```powershell
-# 方式 A: Make
+# Make (MinGW)
 make
 make test
 
-# 方式 B: CMake
+# CMake (MinGW / MSVC)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build --output-on-failure
 ```
 
-所有单元测试在 `%TEMP%` 下创建临时合成 SQLite 数据库，**绝不触碰你真实的 Apple Music 资料库**。
+单元测试仅在 `%TEMP%` 临时目录中生成模拟数据库，不会读写本机真实的 Apple Music 资料库。
 
 ---
 
-## 目录结构
+## 目录说明
 
 ```text
 src/
-  sqlite_shim.h / sqlite_shim.c    # 安全加载系统 winsqlite3.dll（防 DLL 劫持）
-  platform_win.h / platform_win.c  # UTF-8/16、路径探测、CNG SHA-256/AES、原子写、WM_CLOSE/Toolhelp32、UWP 检测
-  db.h / db.c                      # Schema 守卫、统计、直链展开、批量回填、WAL 轮转备份/回滚、事务修复
-  inflate.h / inflate.c            # 纯 C11 RFC 1950/1951 zlib 解压器（含 Adler-32 校验）
-  fetcher.h / fetcher.c            # 受控并发 WinHTTP 直下引擎、JPEG/PNG 解析与分批落盘回填
-  musicdb.h / musicdb.c            # 只读 Library.musicdb 扫描、iTunes Lookup 批量查询与封面导出
-  diagnostics.h / diagnostics.c    # Winsock2 Fake-IP 检测（含 librarydaap）、WinHTTP CDN 抽检
-  main.c                           # CLI 子命令、JSON 输出、双击交互导出询问与驻留
+  sqlite_shim.h / sqlite_shim.c    # 动态加载系统 winsqlite3.dll
+  platform_win.h / platform_win.c  # 路径探测、UTF-8 控制台输出、进程启停、UWP 检查、SHA-256/AES
+  db.h / db.c                      # 数据库统计、URL 展开、分批回填、WAL 备份/回滚、状态重置
+  inflate.h / inflate.c            # zlib 解压（用于只读解析 Library.musicdb）
+  fetcher.h / fetcher.c            # 多线程 WinHTTP 封面拉取与图片尺寸校验
+  musicdb.h / musicdb.c            # Library.musicdb 只读扫描与 iTunes Lookup 封面导出
+  diagnostics.h / diagnostics.c    # DNS Fake-IP 检查与 CDN 链接抽检
+  main.c                           # 命令行入口、参数解析与交互提示
 tests/
-  test_main.c                      # 纯 C 单元测试与 CLI 端到端冒烟测试
+  test_main.c                      # 单元测试与 CLI 冒烟测试
 docs/
-  POSTMORTEM.md                    # 完整排障历程、踩坑复盘与 C 重写记录
-  NETWORK_GUIDE.md                 # Clash Verge / Mihomo 防复发配置指南
+  POSTMORTEM.md                    # 排查记录与原理说明
+  NETWORK_GUIDE.md                 # 代理环境配置参考
 CMakeLists.txt
 Makefile
 ```
@@ -132,6 +135,6 @@ Makefile
 
 ## 免责声明与协议
 
-本工具仅针对用户本机 `artwork.sqlite` 的封面缓存状态字段进行备份与无损重置，不涉及 DRM 绕过、音频下载或任何云端账号接口操作。与 Apple Inc. 无关。
+本工具仅读写本机 `artwork.sqlite` 缓存数据库及 `artwork/` 缓存目录，对 `Library.musicdb` 仅做只读解析；不涉及 DRM 绕过或音频文件下载，与 Apple Inc. 无关。操作前建议留意自动生成的备份文件，也可先用 `--dry-run` 确认情况。
 
 基于 [MIT License](LICENSE) 开源。

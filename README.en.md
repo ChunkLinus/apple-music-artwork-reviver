@@ -1,49 +1,84 @@
-# Apple Music Artwork Reviver (Windows · Pure C11)
+# Apple Music Artwork Reviver
 
-**A tiny, zero-dependency, single-binary C11 tool to diagnose and non-destructively repair missing/grayed-out album artwork in Apple Music for Windows (`AppleInc.AppleMusicWin`).**
+A Windows command-line tool to diagnose and recover missing/grayed-out album artwork in the Microsoft Store version of Apple Music (`AppleInc.AppleMusicWin`).
 
-[中文说明 (Chinese README)](README.md) · [Technical Postmortem (ZH)](docs/POSTMORTEM.md) · [Network & Proxy Guide (ZH)](docs/NETWORK_GUIDE.md)
+[中文说明](README.md) · [Investigation Notes (ZH)](docs/POSTMORTEM.md) · [Proxy & Network Notes (ZH)](docs/NETWORK_GUIDE.md)
 
 ---
 
-## Highlights
+## What It Does
 
-- **Pure C11, zero external dependencies**: no Python, no bundled DLLs, no vendored multi-MB `sqlite3.c` or `zlib`. Dynamically loads Windows built-in `winsqlite3.dll` (hardened with `LOAD_LIBRARY_SEARCH_SYSTEM32`), plus native **Windows CNG (`bcrypt.dll`)** (SHA-256 & AES-128-ECB), **Winsock2** (DNS Fake-IP detection including `librarydaap.itunes.apple.com`), **WinHTTP** (controlled-concurrency direct CDN backfill & reachability probes), **Toolhelp32** / `WM_CLOSE` (graceful app shutdown), and **Shell32**.
-- **Direct CDN backfill (bypasses Apple's 1,000-connection storm)**: directly fetches deadlocked/pending `DirectURL` (expanding `{w}x{h}` templates) and path-based `CloudToken` artwork over 12 threads (configurable `--concurrency 1..32`) with retries, writes atomically to `artwork/`, and checkpoint-commits `cache_items (status = 1)` without modifying `artwork_source`. Non-CDN tokens (user-uploaded 64-hex hashes, `rt.*`) and CDN failures fall back to native `status = 5 -> 2` (or pass `--unlock-only`).
-- **Read-only `Library.musicdb` missing-token audit & optional cover export**: decrypts/decompresses `Library.musicdb` strictly read-only to report albums absent from `artwork.sqlite` (`catalog_replaced` vs `delisted`). On double-click, asks interactively whether to export `1200x1200` covers into `MissingArtwork\` (with `README_MISSING_COVERS.txt`); also available via `missing` and `missing --export`.
-- **Non-destructive & idempotent**: preserves all `status = 1` cached artwork and disk cache files. Schema validation before read/write, rotating backups including `-wal`/`-shm` sidecars, single `BEGIN IMMEDIATE` transaction with rollback, `PRAGMA integrity_check`, and `backups`/`restore` commands.
-- **Friendly UX**: double-click `am-artwork-reviver.exe` to run repair and keep the console open automatically (`GetConsoleProcessList`), or invoke from CLI with full scripting & `--json` support.
+Gray album placeholders in Apple Music for Windows usually come from a few distinct causes. This tool addresses them as follows:
+
+1. **Recover deadlocked/pending entries in `artwork.sqlite` (`status = 5` / `2`)**
+   - Backs up `artwork.sqlite` (including `-wal` and `-shm` sidecars) before writing.
+   - Fetches `DirectURL` (expanding `{w}x{h}` templates) and path-based `CloudToken` artwork directly from Apple's image CDN using controlled concurrency (default 12 threads, configurable `1..32`), writes files into `artwork/`, and updates `cache_items` to `status = 1` in batches. This helps avoid `AMPLibraryAgent.exe` flooding requests on large libraries and relapsing back to `status = 5`.
+   - Falls back to resetting `status = 5 -> 2` for non-CDN tokens (such as 64-hex user uploads or `rt.*`) and failed downloads (or when `--unlock-only` is passed), letting Apple Music retry on launch.
+   - Cleans up unreferenced dead rows (`status IN (2, 5)` no longer referenced by `item_to_artwork`) left behind after deleting tracks, while leaving existing `status = 1` cached items intact.
+
+2. **Read-only audit of missing artwork tokens in `Library.musicdb`**
+   - Some albums have no entry in `artwork.sqlite` at all—typically after a label replaces/re-releases an album and Apple Cloud Library drops `cloud-artwork-token`, or when a track is delisted.
+   - Decrypts and parses `Library.musicdb` strictly **read-only** to list affected albums (`catalog_replaced` vs `delisted`).
+   - Optionally queries the iTunes Lookup API to export high-res covers into a `MissingArtwork\` folder (with a guide file) so you can add them manually via *Properties → Artwork* (preserving play counts) or delete and re-add the album.
+
+3. **Read-only diagnostics (`diagnose`)**
+   - Reports `artwork.sqlite` status counts, disk cache size, DNS Fake-IP (`198.18.x.x`) checks for `is1-ssl.mzstatic.com` / `itunes.apple.com` / `librarydaap.itunes.apple.com`, UWP loopback exemption status, optional CDN spot-checks, and `Library.musicdb` missing-token counts.
+
+### Limitations
+
+- **Never edits `Library.musicdb`**: albums missing `cloud-artwork-token` are only reported (and optionally exported), not modified automatically.
+- **Delisted albums**: tracks without a catalog ID or no longer returned by the iTunes Lookup API cannot be exported.
+- **Network dependent**: direct fetch and export require working access to Apple's CDN / iTunes API from your current network or system proxy.
+
+---
 
 ## Quick Start
 
+Download `am-artwork-reviver.exe` from [Releases](../../releases) and double-click it, or run from PowerShell/CMD:
+
 ```powershell
-# Double-click the exe, or run from terminal:
-.\build\am-artwork-reviver.exe diagnose
-.\build\am-artwork-reviver.exe diagnose --check-urls 5 --json
-.\build\am-artwork-reviver.exe repair --dry-run
-.\build\am-artwork-reviver.exe repair
-.\build\am-artwork-reviver.exe repair --unlock-only
-.\build\am-artwork-reviver.exe missing
-.\build\am-artwork-reviver.exe missing --export
-.\build\am-artwork-reviver.exe backups
-.\build\am-artwork-reviver.exe restore
+# Read-only diagnostics
+.\am-artwork-reviver.exe diagnose
+.\am-artwork-reviver.exe diagnose --check-urls 5 --json
+
+# Dry-run inspection (no changes)
+.\am-artwork-reviver.exe repair --dry-run
+
+# Repair artwork cache (default direct fetch; or --unlock-only)
+.\am-artwork-reviver.exe repair
+.\am-artwork-reviver.exe repair --concurrency 8
+.\am-artwork-reviver.exe repair --unlock-only
+
+# Audit / export albums missing cloud-artwork-token in Library.musicdb
+.\am-artwork-reviver.exe missing
+.\am-artwork-reviver.exe missing --export
+
+# List or restore backups
+.\am-artwork-reviver.exe backups
+.\am-artwork-reviver.exe restore
 ```
+
+---
 
 ## Build & Test
 
-Requires MinGW-w64 (`gcc`) or MSVC on Windows 10/11:
+Requires Windows 10/11 with **MinGW-w64 (GCC)** or **MSVC** (uses built-in Windows `winsqlite3.dll`, `bcrypt.dll`, WinHTTP, and Winsock2):
 
 ```powershell
-# Make
+# Make (MinGW)
 make
 make test
 
-# Or CMake
+# CMake (MinGW / MSVC)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build --output-on-failure
 ```
 
+Unit tests run against temporary synthetic databases under `%TEMP%` and do not touch your real Apple Music library.
+
+---
+
 ## Disclaimer & License
 
-Only inspects and safely updates local `artwork.sqlite` cache status fields on the user's machine. Not affiliated with Apple Inc. Licensed under the [MIT License](LICENSE).
+Only reads/updates local `artwork.sqlite` cache records and `artwork/` files, and reads `Library.musicdb` strictly read-only. Does not bypass DRM or download audio. Not affiliated with Apple Inc. Licensed under the [MIT License](LICENSE).
