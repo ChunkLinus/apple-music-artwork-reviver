@@ -25,9 +25,7 @@
   - 编译开启 `-std=c11 -Wall -Wextra -Wpedantic -Werror`，零警告。
   - 自带双击驻留检测（`GetConsoleProcessList`）：直接双击 `.exe` 会在结束后交互询问导出（如有）并等待按回车；命令行调用则不阻塞立刻退出。
 
----
-
-## 故障根因速览
+## 修复思路
 
 这不是磁盘被清理，而是 **Apple Music Windows 版（`AppleInc.AppleMusicWin`）的 SQLite 状态死锁机制**叠加网络/代理环境波动：
 
