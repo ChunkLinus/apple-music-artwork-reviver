@@ -66,8 +66,83 @@ typedef struct AmBackupList {
     size_t count;
 } AmBackupList;
 
+typedef struct AmPendingArtwork {
+    char artwork_id[128];
+    int size_kind;
+    int location_type;
+    char location[1024];
+    char resolved_url[1280];
+    int can_direct_fetch;
+} AmPendingArtwork;
+
+typedef struct AmFetchedUpdate {
+    char artwork_id[128];
+    int size_kind;
+    char extension[16];
+    char image_hash[65];
+    int width;
+    int height;
+} AmFetchedUpdate;
+
 /* Read-only helper returning location_type human label. */
 const char *am_location_type_name(int location_type, char *buf, size_t buf_len);
+
+/* Return 1 if artwork_id contains only safe filename characters ([A-Za-z0-9_-]). */
+int am_is_safe_artwork_id(const char *artwork_id);
+
+/* Build a direct HTTPS download URL from an artwork_source row.
+ * Expands {w}, {h}, {f} placeholders for DirectURL (type=2) and maps valid
+ * mzstatic relative paths for CloudToken (type=4). Returns 1 if direct-fetchable. */
+int am_build_artwork_download_url(
+    int location_type,
+    const char *location,
+    char *out_url,
+    size_t out_len
+);
+
+/* List all referenced cache_items with status IN (2, 5) joined with artwork_source.
+ * Caller frees *out_items with free(). */
+int am_db_list_pending_artwork(
+    const char *db_path,
+    int timeout_ms,
+    AmPendingArtwork **out_items,
+    size_t *out_count,
+    char *errbuf,
+    size_t errbuf_len
+);
+
+/* Apply a batch of directly fetched artwork metadata updates to cache_items (status=1).
+ * Leaves artwork_source untouched. Returns 0 on success, -1 error, -2 schema mismatch. */
+int am_db_apply_fetched_batch(
+    const char *db_path,
+    const AmFetchedUpdate *updates,
+    size_t count,
+    int timeout_ms,
+    int *out_updated,
+    char *errbuf,
+    size_t errbuf_len
+);
+
+/* Run read-only PRAGMA integrity_check on artwork.sqlite. */
+int am_db_check_integrity(
+    const char *db_path,
+    int timeout_ms,
+    char *out_check,
+    size_t out_len,
+    char *errbuf,
+    size_t errbuf_len
+);
+
+/* Load all item_id values from item_to_artwork sorted ascending for binary search.
+ * Caller frees *out_ids with free(). */
+int am_db_load_mapped_item_ids(
+    const char *db_path,
+    int timeout_ms,
+    int64_t **out_ids,
+    size_t *out_count,
+    char *errbuf,
+    size_t errbuf_len
+);
 
 /* Query library statistics strictly read-only (?mode=ro).
  * Returns 0 on success, -1 on general error, -2 on schema mismatch. */

@@ -6,15 +6,24 @@
 
 ---
 
-## 为什么值得用纯 C 重写？
+## v2.1 新特性
 
-- **真正零依赖**：不要求安装 Python，也不打包任何第三方 DLL 或几 MB 的 `sqlite3.c`——直接通过 `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)` 安全调用 Windows 10/11 系统自带的 **`winsqlite3.dll`**、**Winsock2** 与 **WinHTTP**。
-- **单文件极小体积**：MinGW-w64 `-O2 -static -s` 编译后仅 **约 70 KB**，下载即双击运行。
+- **受控并发直下回填（彻底解决 `CloudToken` 大库复发）**：苹果 `AMPLibraryAgent.exe` 会将全部 `CloudToken` 塞进单次巨型 DAAP POST 请求并以硬编码 `1000` 并发拉图，导致大库大量复发 `status = 5`（下架/跨区老歌更会被直接判死刑）。新版工具内置 **12 线程（可配 `1..32`）WinHTTP 直下引擎**（自动展开 `{w}x{h}` 模板 URL、直拼路径型 `CloudToken`），计算大写 SHA-256（系统 `bcrypt.dll`）、解析 JPEG/PNG 尺寸，原子写入 `artwork/` 并每 50 张事务提交回 `cache_items (status = 1)`；极少数非路径 token（如用户自传 64 位 hex、`rt.*`）与 CDN 失败项自动回退原生 `5 -> 2`。
+- **只读扫描 `Library.musicdb` 缺失 token 专辑**：部分专辑因版权方换源重新上架，苹果云端会丢失 `cloud-artwork-token`（在 `artwork.sqlite` 里完全无记录）。工具**严格只读**解密解析 `Library.musicdb`，精准区分「换源可恢复」与「已彻底下架」两类专辑并给出恢复方案，绝不修改主资料库。
+- **可选高清封面导出（双击交互询问 + `missing --export`）**：双击运行结束后若发现换源丢失封面专辑，会主动询问是否将 `1200x1200` 高清封面导出到 `MissingArtwork\` 目录（含 `README_MISSING_COVERS.txt` 说明与逐张 `[OK]`/`[FAIL]` 结果），方便保留播放次数手动右键「属性 → 插图」替换。
+- **诊断增强**：`diagnose` 新增 `librarydaap.itunes.apple.com` Fake-IP DNS 检测、`{w}x{h}` 模板 URL 展开抽检，以及只读 `Library.musicdb` 缺失封面汇总。
+
+---
+
+## 为什么值得用纯 C 编写？
+
+- **真正零依赖**：不要求安装 Python，也不打包任何第三方 DLL 或几 MB 的 `sqlite3.c`——直接安全调用 Windows 10/11 系统自带的 **`winsqlite3.dll`**、**`bcrypt.dll`**、**Winsock2** 与 **WinHTTP**（含内置纯 C RFC 1950/1951 zlib 解压器）。
+- **单文件极小体积**：MinGW-w64 `-O2 -static -s` 编译后仅 **约 100 KB**，下载即双击运行。
 - **更稳的底层安全边界**：
   - 全程严格 `UTF-8 ↔ UTF-16` 宽字符路径处理，兼容中文用户名与空格路径（含完整 URI 百分号编码）。
   - 优雅退出使用原生 `EnumWindows` + `WM_CLOSE` 让 `AMPLibraryAgent` 落盘 WAL，再通过 `Toolhelp32` 清理残留进程。
   - 编译开启 `-std=c11 -Wall -Wextra -Wpedantic -Werror`，零警告。
-  - 自带双击驻留检测（`GetConsoleProcessList`）：直接双击 `.exe` 会在结束后等待按回车；命令行调用则立刻退出。
+  - 自带双击驻留检测（`GetConsoleProcessList`）：直接双击 `.exe` 会在结束后交互询问导出（如有）并等待按回车；命令行调用则不阻塞立刻退出。
 
 ---
 
@@ -54,19 +63,23 @@
 ### 方式二：命令行使用
 
 ```powershell
-# 1. 只读全面诊断（数据库 + Fake-IP DNS + UWP 回环豁免）
+# 1. 只读全面诊断（数据库 + Fake-IP DNS + UWP 回环豁免 + Library.musicdb 缺失检测）
 .\build\am-artwork-reviver.exe diagnose
 
-# 额外使用 WinHTTP 抽检 5 条直链封面是否 HTTP 200（可选 --json）
+# 额外使用 WinHTTP 抽检 5 条直链封面是否 HTTP 200（自动展开 {w}x{h}，可选 --json）
 .\build\am-artwork-reviver.exe diagnose --check-urls 5 --json
 
 # 2. 演练模式（只看不改）
 .\build\am-artwork-reviver.exe repair --dry-run
 
-# 3. 执行无损修复（支持 --no-launch / --no-clean-orphans / --keep-backups 5）
+# 3. 执行无损修复（默认直下回填，支持 --concurrency 12 / --unlock-only / --no-launch / --no-musicdb / --keep-backups 5）
 .\build\am-artwork-reviver.exe repair
 
-# 4. 查看或回滚备份
+# 4. 查看缺失 cloud-artwork-token 的专辑并可选导出高清封面（支持 --out-dir / --country us / --json）
+.\build\am-artwork-reviver.exe missing
+.\build\am-artwork-reviver.exe missing --export
+
+# 5. 查看或回滚备份
 .\build\am-artwork-reviver.exe backups
 .\build\am-artwork-reviver.exe restore --dry-run
 .\build\am-artwork-reviver.exe restore
@@ -101,10 +114,13 @@ ctest --test-dir build --output-on-failure
 ```text
 src/
   sqlite_shim.h / sqlite_shim.c    # 安全加载系统 winsqlite3.dll（防 DLL 劫持）
-  platform_win.h / platform_win.c  # UTF-8/16、路径探测、WM_CLOSE/Toolhelp32、UWP 检测
-  db.h / db.c                      # Schema 守卫、统计、WAL 轮转备份/回滚、事务修复
-  diagnostics.h / diagnostics.c    # Winsock2 Fake-IP 检测、WinHTTP CDN 抽检
-  main.c                           # CLI 参数解析、JSON 输出、恢复进度监控、双击驻留
+  platform_win.h / platform_win.c  # UTF-8/16、路径探测、CNG SHA-256/AES、原子写、WM_CLOSE/Toolhelp32、UWP 检测
+  db.h / db.c                      # Schema 守卫、统计、直链展开、批量回填、WAL 轮转备份/回滚、事务修复
+  inflate.h / inflate.c            # 纯 C11 RFC 1950/1951 zlib 解压器（含 Adler-32 校验）
+  fetcher.h / fetcher.c            # 受控并发 WinHTTP 直下引擎、JPEG/PNG 解析与分批落盘回填
+  musicdb.h / musicdb.c            # 只读 Library.musicdb 扫描、iTunes Lookup 批量查询与封面导出
+  diagnostics.h / diagnostics.c    # Winsock2 Fake-IP 检测（含 librarydaap）、WinHTTP CDN 抽检
+  main.c                           # CLI 子命令、JSON 输出、双击交互导出询问与驻留
 tests/
   test_main.c                      # 纯 C 单元测试与 CLI 端到端冒烟测试
 docs/

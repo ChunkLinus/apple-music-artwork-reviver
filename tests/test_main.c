@@ -1,10 +1,14 @@
 #define WIN32_LEAN_AND_MEAN
 #include "db.h"
 #include "diagnostics.h"
+#include "fetcher.h"
+#include "inflate.h"
+#include "musicdb.h"
 #include "platform_win.h"
 #include "sqlite_shim.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -501,6 +505,486 @@ static void test_recommendations_and_url_sample(void) {
     rm_tree(dir);
 }
 
+static void test_url_builder_and_safety(void) {
+    char url[1280];
+    ASSERT_TRUE(am_build_artwork_download_url(
+        AM_LOC_DIRECT_URL,
+        "https://is1-ssl.mzstatic.com/image/thumb/Music1/v4/a/cover.jpg/1200x1200bb.jpg",
+        url, sizeof(url)) == 1, "direct normal URL");
+    ASSERT_TRUE(strcmp(url, "https://is1-ssl.mzstatic.com/image/thumb/Music1/v4/a/cover.jpg/1200x1200bb.jpg") == 0,
+                "direct normal URL verbatim");
+
+    ASSERT_TRUE(am_build_artwork_download_url(
+        AM_LOC_DIRECT_URL,
+        "https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/b/cover.jpg/{w}x{h}ac.{f}",
+        url, sizeof(url)) == 1, "direct template URL");
+    ASSERT_TRUE(strcmp(url, "https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/b/cover.jpg/600x600ac.jpg") == 0,
+                "template expansion mismatch");
+
+    ASSERT_TRUE(am_build_artwork_download_url(
+        AM_LOC_CLOUD_TOKEN,
+        "Music126/v4/8c/f0/74/8cf074d9-7183-73c8-0663-0edcbf960c67/cover.jpg",
+        url, sizeof(url)) == 1, "cloud token v4");
+    ASSERT_TRUE(strcmp(url, "https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/8c/f0/74/8cf074d9-7183-73c8-0663-0edcbf960c67/cover.jpg/1200x1200bb.jpg") == 0,
+                "cloud token v4 url mismatch");
+
+    ASSERT_TRUE(am_build_artwork_download_url(AM_LOC_CLOUD_TOKEN, "Features/07/83/d4/dj.hhzvepsc.jpg", url, sizeof(url)) == 1,
+                "legacy Features token");
+    ASSERT_TRUE(am_build_artwork_download_url(AM_LOC_CLOUD_TOKEN, "Music/y2005/m01/d20/h14/s05.bkornbke.jpg", url, sizeof(url)) == 1,
+                "legacy Music/y2005 token");
+
+    /* Non-CDN tokens must be rejected cleanly. */
+    ASSERT_TRUE(am_build_artwork_download_url(
+        AM_LOC_CLOUD_TOKEN,
+        "da5b8832dca2b803179260076d639889c16fcbb590b8a2fa772473a3f4b585d7",
+        url, sizeof(url)) == 0, "64-hex upload hash must be rejected");
+    ASSERT_TRUE(am_build_artwork_download_url(AM_LOC_CLOUD_TOKEN, "rt.1952427845", url, sizeof(url)) == 0,
+                "rt.* token must be rejected");
+    ASSERT_TRUE(am_build_artwork_download_url(AM_LOC_CLOUD_TOKEN, "Music126/../secret.jpg", url, sizeof(url)) == 0,
+                "path traversal must be rejected");
+    ASSERT_TRUE(am_build_artwork_download_url(AM_LOC_CLOUD_TOKEN, "https://evil/a.jpg", url, sizeof(url)) == 0,
+                "full URL in CloudToken must be rejected");
+
+    ASSERT_TRUE(am_is_safe_artwork_id("2B36BB07-2599-418A-A719-5DB8CEDCCCFA") == 1, "UUID must be safe");
+    ASSERT_TRUE(am_is_safe_artwork_id("../escape") == 0, "traversal ID must be rejected");
+    ASSERT_TRUE(am_is_safe_artwork_id("") == 0, "empty ID must be rejected");
+}
+
+static void test_crypto_and_image_parsers(void) {
+    char hex[65];
+    ASSERT_TRUE(am_sha256_hex_upper((const uint8_t *)"", 0, hex) == 0, "sha256 empty");
+    ASSERT_TRUE(strcmp(hex, "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855") == 0, "sha256 empty digest");
+
+    ASSERT_TRUE(am_sha256_hex_upper((const uint8_t *)"abc", 3, hex) == 0, "sha256 abc");
+    ASSERT_TRUE(strcmp(hex, "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD") == 0, "sha256 abc digest");
+
+    /* NIST FIPS-197 Appendix B AES-128-ECB test vector. */
+    static const uint8_t kKey[16] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+    };
+    static const uint8_t kCipher[16] = {
+        0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+        0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a
+    };
+    static const uint8_t kExpectPlain[16] = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff
+    };
+    uint8_t plain[16];
+    ASSERT_TRUE(am_aes128_ecb_decrypt(kKey, kCipher, plain, 16) == 0, "aes128 decrypt");
+    ASSERT_TRUE(memcmp(plain, kExpectPlain, 16) == 0, "aes128 NIST vector mismatch");
+    ASSERT_TRUE(am_aes128_ecb_decrypt(kKey, kCipher, plain, 15) != 0, "non-multiple of 16 must fail");
+
+    /* Minimal synthetic JPEG with SOF0 (1200x900). */
+    static const uint8_t kJpeg[] = {
+        0xFF, 0xD8,
+        0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+        0xFF, 0xC0, 0x00, 0x0B, 0x08,
+        0x03, 0x84, /* height = 900 */
+        0x04, 0xB0, /* width  = 1200 */
+        0x01, 0x01, 0x11, 0x00,
+        0xFF, 0xD9
+    };
+    char ext[16];
+    int w = 0, h = 0;
+    ASSERT_TRUE(am_parse_image_info(kJpeg, sizeof(kJpeg), ext, sizeof(ext), &w, &h) == 1, "parse JPEG");
+    ASSERT_TRUE(strcmp(ext, "jpeg") == 0 && w == 1200 && h == 900, "JPEG info mismatch");
+
+    /* Minimal synthetic PNG header + IHDR (600x400). */
+    static const uint8_t kPng[] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R',
+        0x00, 0x00, 0x02, 0x58, /* width  = 600 */
+        0x00, 0x00, 0x01, 0x90  /* height = 400 */
+    };
+    ASSERT_TRUE(am_parse_image_info(kPng, sizeof(kPng), ext, sizeof(ext), &w, &h) == 1, "parse PNG");
+    ASSERT_TRUE(strcmp(ext, "png") == 0 && w == 600 && h == 400, "PNG info mismatch");
+
+    const char *html = "<html><body>404 Not Found</body></html>";
+    ASSERT_TRUE(am_parse_image_info((const uint8_t *)html, strlen(html), ext, sizeof(ext), &w, &h) == 0,
+                "HTML must be rejected");
+}
+
+static void test_zlib_inflater(void) {
+    static const uint8_t kZlibStored[] = {
+        0x78, 0x01, 0x01, 0x11, 0x00, 0xee, 0xff,
+        0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x73, 0x74,
+        0x6f, 0x72, 0x65, 0x64, 0x20, 0x7a, 0x6c, 0x69,
+        0x62, 0x3b, 0xb3, 0x06, 0x97
+    };
+    static const uint8_t kZlibFixed[] = {
+        0x78, 0x01, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57,
+        0x40, 0x26, 0xd3, 0x32, 0x2b, 0x52, 0x53, 0x14,
+        0x32, 0x4a, 0xd3, 0xd2, 0x72, 0x13, 0xf3, 0x14,
+        0x01, 0xc5, 0xf2, 0x0b, 0xd3
+    };
+    static const uint8_t kZlibDyn[] = {
+        0x78, 0xda, 0xed, 0x8f, 0xc9, 0x4e, 0x04, 0x31, 0x0c, 0x44, 0x7f, 0xc5, 0x23, 0xe0, 0xc4, 0x80,
+        0xd8, 0x97, 0x03, 0x12, 0xfb, 0xda, 0xec, 0x0c, 0xab, 0x10, 0xf2, 0x24, 0xa6, 0x31, 0xc4, 0x49,
+        0x77, 0xc7, 0x19, 0x06, 0x10, 0xff, 0x4e, 0x86, 0xfe, 0x0b, 0xc4, 0xcd, 0x96, 0xab, 0x5e, 0xb9,
+        0x8a, 0xd0, 0x90, 0x00, 0x57, 0x31, 0x09, 0xd8, 0xe0, 0x42, 0x03, 0x91, 0x15, 0x50, 0x48, 0xbb,
+        0x60, 0x82, 0x8f, 0x64, 0x94, 0x34, 0x35, 0x80, 0x96, 0x2b, 0x8e, 0x86, 0x7d, 0x09, 0xe4, 0x38,
+        0x1f, 0x23, 0xd9, 0x6c, 0x00, 0xe2, 0x14, 0x25, 0x58, 0x50, 0x92, 0x2a, 0x9b, 0xd9, 0x1b, 0xb6,
+        0x6c, 0x93, 0x57, 0x48, 0x0a, 0x0e, 0xfb, 0x19, 0x0f, 0xa4, 0x2d, 0x9a, 0x40, 0xb0, 0xf4, 0x08,
+        0xe8, 0xb8, 0x4e, 0x38, 0x0d, 0x3d, 0x05, 0xf2, 0x2c, 0x99, 0x0d, 0xc2, 0xa3, 0x61, 0x90, 0x57,
+        0x94, 0x2e, 0xd4, 0x89, 0x23, 0xf8, 0x10, 0xb5, 0x49, 0x16, 0x68, 0x48, 0x8d, 0x61, 0x45, 0xe5,
+        0xe0, 0x21, 0x39, 0x87, 0x62, 0x42, 0x4b, 0x1e, 0x89, 0x38, 0xf2, 0x28, 0xe9, 0x17, 0xc9, 0x55,
+        0x16, 0x03, 0x61, 0x7e, 0x5c, 0xf2, 0x4f, 0xa1, 0x2d, 0x90, 0xa3, 0xb4, 0x03, 0xc5, 0x7f, 0xcf,
+        0x3f, 0xd5, 0x73, 0x66, 0x76, 0x6e, 0x7e, 0x61, 0x71, 0x69, 0x79, 0x65, 0x15, 0xfb, 0xc6, 0xd2,
+        0x73, 0xf9, 0xc2, 0xaf, 0x6f, 0x4e, 0x7c, 0xa8, 0xea, 0x26, 0x6a, 0x1a, 0xbc, 0x0f, 0x3f, 0x3e,
+        0x37, 0x36, 0xb7, 0xb6, 0x77, 0x76, 0xf7, 0xf6, 0x0f, 0x0e, 0x8f, 0x8a, 0xe3, 0x93, 0xd3, 0xb3,
+        0xf3, 0x8b, 0xcb, 0xab, 0xde, 0xf5, 0xcd, 0xed, 0xdd, 0xfd, 0xd3, 0xe4, 0xd4, 0xda, 0xc3, 0xe3,
+        0xd7, 0x77, 0x67, 0x7d, 0x6c, 0x7c, 0xe2, 0x07, 0xaf, 0x82, 0x19, 0x42
+    };
+
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    char err[256] = {0};
+
+    ASSERT_TRUE(am_zlib_decompress(kZlibStored, sizeof(kZlibStored), &out, &out_len, 1024, err, sizeof(err)) == 0, err);
+    ASSERT_EQ_I64(out_len, 17, "stored len");
+    ASSERT_TRUE(memcmp(out, "hello stored zlib", 17) == 0, "stored payload");
+    free(out);
+
+    ASSERT_TRUE(am_zlib_decompress(kZlibFixed, sizeof(kZlibFixed), &out, &out_len, 1024, err, sizeof(err)) == 0, err);
+    ASSERT_EQ_I64(out_len, 32, "fixed len");
+    ASSERT_TRUE(memcmp(out, "hello hello hello fixed huffman!", 32) == 0, "fixed payload");
+    free(out);
+
+    ASSERT_TRUE(am_zlib_decompress(kZlibDyn, sizeof(kZlibDyn), &out, &out_len, 4096, err, sizeof(err)) == 0, err);
+    ASSERT_EQ_I64(out_len, 771, "dynamic len");
+    ASSERT_TRUE(memcmp(out, "Lorem ipsum dolor sit amet, cons", 32) == 0, "dynamic head");
+    free(out);
+
+    /* Corrupted Adler-32 trailer must fail cleanly. */
+    uint8_t bad[sizeof(kZlibStored)];
+    memcpy(bad, kZlibStored, sizeof(bad));
+    bad[sizeof(bad) - 1] ^= 0xFF;
+    ASSERT_TRUE(am_zlib_decompress(bad, sizeof(bad), &out, &out_len, 1024, err, sizeof(err)) != 0,
+                "corrupted adler32 must fail");
+}
+
+static void test_fetched_batch_backfill(void) {
+    char dir[MAX_PATH];
+    ASSERT_TRUE(make_temp_dir(dir, sizeof(dir), "bf") == 0, "make_temp_dir failed");
+    char db[512];
+    snprintf(db, sizeof(db), "%s\\artwork.sqlite", dir);
+    ASSERT_TRUE(create_synthetic_db(db) == 0, "create_synthetic_db failed");
+
+    char err[256] = {0};
+    AmPendingArtwork *items = NULL;
+    size_t count = 0;
+    ASSERT_TRUE(am_db_list_pending_artwork(db, 5000, &items, &count, err, sizeof(err)) == 0, err);
+    ASSERT_EQ_I64(count, 3, "expected 3 referenced pending items (2 error + 1 in_progress)");
+    int saw_non_cdn = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(items[i].artwork_id, "err-cloud") == 0) {
+            ASSERT_TRUE(items[i].can_direct_fetch == 0, "synthetic non-slash token must not be direct-fetchable");
+            saw_non_cdn = 1;
+        }
+    }
+    ASSERT_TRUE(saw_non_cdn == 1, "must include err-cloud");
+    free(items);
+
+    AmFetchedUpdate upd;
+    memset(&upd, 0, sizeof(upd));
+    strcpy(upd.artwork_id, "err-direct");
+    upd.size_kind = 1;
+    strcpy(upd.extension, "jpeg");
+    strcpy(upd.image_hash, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    upd.width = 1200;
+    upd.height = 1200;
+
+    int updated = 0;
+    ASSERT_TRUE(am_db_apply_fetched_batch(db, &upd, 1, 5000, &updated, err, sizeof(err)) == 0, err);
+    ASSERT_EQ_I64(updated, 1, "expected 1 updated row");
+
+    AmLibraryStats st;
+    ASSERT_TRUE(am_db_query_stats(db, 1, 5000, &st, err, sizeof(err)) == 0, err);
+    ASSERT_TRUE(strcmp(st.integrity_check, "ok") == 0, "integrity ok after backfill");
+    ASSERT_EQ_I64(st.cached_total, 3, "cached_total increased to 3");
+    ASSERT_EQ_I64(st.ref_error, 1, "ref_error decreased to 1");
+
+    /* Confirm artwork_source was NOT modified. */
+    const AmSqliteApi *sq = am_sqlite_get(err, sizeof(err));
+    sqlite3 *conn = NULL;
+    ASSERT_TRUE(sq && sq->open_v2(db, &conn, AM_SQLITE_OPEN_READONLY, NULL) == AM_SQLITE_OK, "open ro");
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_TRUE(sq->prepare_v2(conn, "SELECT location FROM artwork_source WHERE artwork_id='err-direct'", -1, &stmt, NULL) == AM_SQLITE_OK, "prep");
+    ASSERT_TRUE(sq->step(stmt) == AM_SQLITE_ROW, "row");
+    const unsigned char *loc = sq->column_text(stmt, 0);
+    ASSERT_TRUE(loc && strcmp((const char *)loc, "https://is1-ssl.mzstatic.com/e1.jpg") == 0, "artwork_source unchanged");
+    sq->finalize(stmt);
+    sq->close(conn);
+
+    rm_tree(dir);
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void put_u64_le(uint8_t *p, uint64_t v) {
+    put_u32_le(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    put_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+static size_t append_buf(uint8_t *dst, size_t pos, const void *src, size_t n) {
+    memcpy(dst + pos, src, n);
+    return pos + n;
+}
+
+static size_t build_text_boma(uint8_t *dst, size_t pos, uint32_t subtype, const wchar_t *ws) {
+    uint32_t wlen = (uint32_t)wcslen(ws);
+    uint32_t byte_len = wlen * 2U;
+    uint32_t bhl = 20U;
+    uint32_t bsl = bhl + 16U + byte_len;
+    memcpy(dst + pos, "boma", 4);
+    put_u32_le(dst + pos + 4, bhl);
+    put_u32_le(dst + pos + 8, bsl);
+    put_u32_le(dst + pos + 12, subtype);
+    put_u32_le(dst + pos + 16, 0);
+    memset(dst + pos + bhl, 0, 16);
+    put_u32_le(dst + pos + bhl + 4, byte_len);
+    for (uint32_t i = 0; i < wlen; i++) {
+        dst[pos + bhl + 16 + i * 2] = (uint8_t)(ws[i] & 0xFFU);
+        dst[pos + bhl + 16 + i * 2 + 1] = (uint8_t)((ws[i] >> 8) & 0xFFU);
+    }
+    return pos + bsl;
+}
+
+static size_t build_boma_raw(uint8_t *dst, size_t pos, uint32_t subtype, const uint8_t *raw, uint32_t rlen) {
+    uint32_t bhl = 20U;
+    uint32_t bsl = bhl + rlen;
+    memcpy(dst + pos, "boma", 4);
+    put_u32_le(dst + pos + 4, bhl);
+    put_u32_le(dst + pos + 8, bsl);
+    put_u32_le(dst + pos + 12, subtype);
+    put_u32_le(dst + pos + 16, 0);
+    if (rlen > 0) memcpy(dst + pos + bhl, raw, rlen);
+    return pos + bsl;
+}
+
+static size_t build_iama(uint8_t *dst, size_t pos, int64_t apid, const wchar_t *album, const wchar_t *artist) {
+    uint32_t hl = 0x20U;
+    size_t start = pos;
+    memset(dst + pos, 0, hl);
+    memcpy(dst + pos, "iama", 4);
+    put_u32_le(dst + pos + 4, hl);
+    put_u32_le(dst + pos + 12, 2U);
+    put_u64_le(dst + pos + 0x10, (uint64_t)apid);
+    pos += hl;
+    pos = build_text_boma(dst, pos, 300, album);
+    pos = build_text_boma(dst, pos, 301, artist);
+    put_u32_le(dst + start + 8, (uint32_t)(pos - start));
+    return pos;
+}
+
+static size_t build_itma(
+    uint8_t *dst,
+    size_t pos,
+    int64_t tid,
+    int64_t apid,
+    uint32_t orig_aid,
+    uint64_t catalog_tid,
+    const char *redownload_or_null
+) {
+    uint32_t hl = 0xC0U;
+    uint32_t bcnt = redownload_or_null ? 2U : 1U;
+    size_t start = pos;
+    memset(dst + pos, 0, hl);
+    memcpy(dst + pos, "itma", 4);
+    put_u32_le(dst + pos + 4, hl);
+    put_u32_le(dst + pos + 12, bcnt);
+    put_u64_le(dst + pos + 0x10, (uint64_t)tid);
+    put_u64_le(dst + pos + 0xac, (uint64_t)apid);
+    pos += hl;
+    uint8_t b1[0x138];
+    memset(b1, 0, sizeof(b1));
+    put_u32_le(b1 + 0xa0, orig_aid);
+    put_u64_le(b1 + 0x130, catalog_tid);
+    pos = build_boma_raw(dst, pos, 1, b1, (uint32_t)sizeof(b1));
+    if (redownload_or_null) {
+        pos = build_boma_raw(dst, pos, 56, (const uint8_t *)redownload_or_null, (uint32_t)strlen(redownload_or_null));
+    }
+    put_u32_le(dst + start + 8, (uint32_t)(pos - start));
+    return pos;
+}
+
+static int test_aes_encrypt_ecb(const uint8_t key[16], uint8_t *buf, size_t len) {
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_KEY_HANDLE hKey = NULL;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, NULL, 0) < 0) return -1;
+    if (BCryptSetProperty(hAlg, BCRYPT_CHAINING_MODE, (PUCHAR)(uintptr_t)BCRYPT_CHAIN_MODE_ECB,
+                          (ULONG)sizeof(BCRYPT_CHAIN_MODE_ECB), 0) < 0) {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return -1;
+    }
+    if (BCryptGenerateSymmetricKey(hAlg, &hKey, NULL, 0, (PUCHAR)(uintptr_t)key, 16, 0) < 0) {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return -1;
+    }
+    ULONG out_bytes = 0;
+    NTSTATUS st = BCryptEncrypt(hKey, buf, (ULONG)len, NULL, NULL, 0, buf, (ULONG)len, &out_bytes, 0);
+    BCryptDestroyKey(hKey);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return (st >= 0 && out_bytes == (ULONG)len) ? 0 : -1;
+}
+
+static uint32_t test_adler32(const uint8_t *data, size_t len) {
+    uint32_t s1 = 1, s2 = 0;
+    for (size_t i = 0; i < len; i++) {
+        s1 = (s1 + data[i]) % 65521U;
+        s2 = (s2 + s1) % 65521U;
+    }
+    return (s2 << 16) | s1;
+}
+
+static void test_musicdb_audit_and_json_parser(void) {
+    char dir[MAX_PATH];
+    ASSERT_TRUE(make_temp_dir(dir, sizeof(dir), "mdb") == 0, "make_temp_dir failed");
+    char db[512];
+    snprintf(db, sizeof(db), "%s\\artwork.sqlite", dir);
+    ASSERT_TRUE(create_synthetic_db(db) == 0, "create_synthetic_db failed");
+
+    /* Build synthetic decompressed Library.musicdb with lama (4 albums) + ltma (5 tracks).
+     * Mapped item_ids in synthetic artwork.sqlite are 1..6.
+     * Album 100: mapped (track 1)
+     * Album 200: mixed  (track 2 mapped, track 20 unmapped)
+     * Album 300: catalog_replaced (track 30 unmapped, sagaId=123, catalog_tid=6802548931)
+     * Album 400: delisted (track 40 unmapped, no redownload params) */
+    uint8_t *raw = (uint8_t *)calloc(1, 32768);
+    ASSERT_TRUE(raw != NULL, "alloc raw");
+    size_t pos = 0;
+
+    /* hsma + lama */
+    size_t h1 = pos;
+    memset(raw + pos, 0, 56);
+    memcpy(raw + pos, "hsma", 4);
+    put_u32_le(raw + pos + 4, 56);
+    pos += 56;
+    size_t lama_pos = pos;
+    memset(raw + pos, 0, 48);
+    memcpy(raw + pos, "lama", 4);
+    put_u32_le(raw + pos + 4, 48);
+    put_u32_le(raw + pos + 8, 4);
+    pos += 48;
+    pos = build_iama(raw, pos, 100, L"Mapped Album", L"Artist A");
+    pos = build_iama(raw, pos, 200, L"Mixed Album", L"Artist B");
+    pos = build_iama(raw, pos, 300, L"\x90ca\x6e38", L"\x86d9\x6c60");
+    pos = build_iama(raw, pos, 400, L"Gone Album", L"Artist D");
+    (void)lama_pos;
+    put_u32_le(raw + h1 + 16, (uint32_t)(pos - h1));
+
+    /* hsma + ltma */
+    size_t h2 = pos;
+    memset(raw + pos, 0, 56);
+    memcpy(raw + pos, "hsma", 4);
+    put_u32_le(raw + pos + 4, 56);
+    pos += 56;
+    memset(raw + pos, 0, 92);
+    memcpy(raw + pos, "ltma", 4);
+    put_u32_le(raw + pos + 4, 92);
+    put_u32_le(raw + pos + 8, 5);
+    pos += 92;
+    pos = build_itma(raw, pos, 1, 100, 111, 222, "adamId=222");
+    pos = build_itma(raw, pos, 2, 200, 333, 444, "sagaId=99");
+    pos = build_itma(raw, pos, 20, 200, 333, 445, "sagaId=100");
+    pos = build_itma(raw, pos, 30, 300, 1709242981U, 6802548931ULL, "sagaId=182900758");
+    pos = build_itma(raw, pos, 40, 400, 555, 666, NULL);
+    put_u32_le(raw + h2 + 16, (uint32_t)(pos - h2));
+
+    /* Wrap in stored zlib stream (single uncompressed block, len <= 65535). */
+    uint8_t *zbuf = (uint8_t *)malloc(pos + 16);
+    ASSERT_TRUE(zbuf != NULL, "alloc zbuf");
+    size_t zp = 0;
+    zbuf[zp++] = 0x78; zbuf[zp++] = 0x01;
+    zbuf[zp++] = 0x01; /* BFINAL=1, BTYPE=0 */
+    put_u32_le(zbuf + zp, (uint32_t)((pos & 0xFFFFU) | (((~pos) & 0xFFFFU) << 16)));
+    zp += 4;
+    zp = append_buf(zbuf, zp, raw, pos);
+    uint32_t adl = test_adler32(raw, pos);
+    zbuf[zp++] = (uint8_t)((adl >> 24) & 0xFFU);
+    zbuf[zp++] = (uint8_t)((adl >> 16) & 0xFFU);
+    zbuf[zp++] = (uint8_t)((adl >> 8) & 0xFFU);
+    zbuf[zp++] = (uint8_t)(adl & 0xFFU);
+    free(raw);
+
+    size_t crypt_len = zp & ~(size_t)15;
+    static const uint8_t kKey[16] = {
+        'B', 'H', 'U', 'I', 'L', 'u', 'i', 'l', 'f', 'g', 'h', 'u', 'i', 'l', 'a', '3'
+    };
+    ASSERT_TRUE(test_aes_encrypt_ecb(kKey, zbuf, crypt_len) == 0, "encrypt synthetic musicdb");
+
+    uint8_t hdr[160];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "hfma", 4);
+    put_u32_le(hdr + 4, 160);
+    put_u32_le(hdr + 8, (uint32_t)(160 + zp));
+    put_u32_le(hdr + 84, (uint32_t)crypt_len);
+
+    uint8_t *full = (uint8_t *)malloc(160 + zp);
+    ASSERT_TRUE(full != NULL, "alloc full");
+    memcpy(full, hdr, 160);
+    memcpy(full + 160, zbuf, zp);
+    free(zbuf);
+
+    char mdb_path[512];
+    snprintf(mdb_path, sizeof(mdb_path), "%s\\Library.musicdb", dir);
+    ASSERT_TRUE(am_write_file_atomic(mdb_path, full, 160 + zp) == 0, "write synthetic Library.musicdb");
+    free(full);
+
+    AmMissingReport mr;
+    am_musicdb_scan_missing(db, 5000, &mr);
+    ASSERT_TRUE(mr.available == 1, mr.skip_reason);
+    ASSERT_EQ_I64(mr.total_tracks, 5, "total_tracks");
+    ASSERT_EQ_I64(mr.mapped_tracks, 2, "mapped_tracks");
+    ASSERT_EQ_I64(mr.unmapped_tracks, 3, "unmapped_tracks");
+    ASSERT_EQ_I64(mr.mixed_album_count, 1, "mixed_album_count");
+    ASSERT_EQ_I64(mr.album_count, 2, "missing album_count");
+    ASSERT_EQ_I64(mr.catalog_replaced_count, 1, "catalog_replaced_count");
+    ASSERT_EQ_I64(mr.delisted_count, 1, "delisted_count");
+    ASSERT_TRUE(mr.albums[0].reason == AM_MISSING_CATALOG_REPLACED, "catalog_replaced sorted first");
+    ASSERT_EQ_I64(mr.albums[0].catalog_track_id, 6802548931LL, "catalog_track_id");
+    ASSERT_TRUE(strcmp(mr.albums[0].album, "\xe9\x83\x8a\xe6\xb8\xb8") == 0, "UTF-8 Chinese album name");
+    ASSERT_TRUE(mr.albums[1].reason == AM_MISSING_DELISTED, "delisted second");
+    am_missing_report_free(&mr);
+
+    /* Test iTunes Lookup JSON parser. */
+    const char *sample_json =
+        "{\"resultCount\":2,\"results\":["
+        "{\"wrapperType\":\"track\",\"trackId\":6802548931,\"meta\":{\"nested\":[1,2]},"
+        "\"artworkUrl100\":\"https:\\/\\/is1-ssl.mzstatic.com\\/image\\/thumb\\/Music221\\/cover.jpg\\/100x100bb.jpg\"},"
+        "{\"wrapperType\":\"collection\",\"collectionId\":999,\"artworkUrl100\":\"https://example.com/skip.jpg\"}"
+        "]}";
+    AmLookupEntry *entries = NULL;
+    size_t ecount = 0;
+    ASSERT_TRUE(am_parse_itunes_lookup_json(sample_json, strlen(sample_json), &entries, &ecount) == 0, "parse json");
+    ASSERT_EQ_I64(ecount, 1, "only trackId entry kept");
+    ASSERT_EQ_I64(entries[0].track_id, 6802548931LL, "parsed trackId");
+    ASSERT_TRUE(strcmp(entries[0].artwork_url, "https://is1-ssl.mzstatic.com/image/thumb/Music221/cover.jpg/1200x1200bb.jpg") == 0,
+                "upgraded to 1200x1200bb.jpg");
+    free(entries);
+
+    /* Test filename sanitization (illegal chars, reserved DOS names, UTF-8 boundary truncation). */
+    char san[128];
+    am_sanitize_filename(" A/B:C*D?\"<E>|F.  ", san, sizeof(san));
+    ASSERT_TRUE(strcmp(san, "A_B_C_D___E__F") == 0, "illegal chars and trim");
+    am_sanitize_filename("CON", san, sizeof(san));
+    ASSERT_TRUE(strcmp(san, "_CON") == 0, "reserved DOS name prefixed");
+    am_sanitize_filename("com1.txt", san, sizeof(san));
+    ASSERT_TRUE(strcmp(san, "_com1.txt") == 0, "reserved DOS stem prefixed");
+    char small[6]; /* fits at most 5 bytes -> 1 Chinese char (3 bytes), must NOT split 2nd char! */
+    am_sanitize_filename("\xe4\xb8\xad\xe6\x96\x87", small, sizeof(small));
+    ASSERT_TRUE(strcmp(small, "\xe4\xb8\xad") == 0, "UTF-8 boundary preserved");
+
+    rm_tree(dir);
+}
+
 static const char *g_exe_path = NULL;
 
 static int run_exe_capture(const char *args_utf8, char *out_buf, size_t out_len) {
@@ -566,6 +1050,79 @@ static int run_exe_capture(const char *args_utf8, char *out_buf, size_t out_len)
     return (int)exit_code;
 }
 
+static int is_valid_utf8_bytes(const char *s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) {
+            i++;
+        } else if ((c & 0xE0U) == 0xC0U) {
+            if (i + 1 >= len || c < 0xC2) return 0;
+            if (((unsigned char)s[i + 1] & 0xC0U) != 0x80U) return 0;
+            i += 2;
+        } else if ((c & 0xF0U) == 0xE0U) {
+            if (i + 2 >= len) return 0;
+            unsigned char c1 = (unsigned char)s[i + 1];
+            unsigned char c2 = (unsigned char)s[i + 2];
+            if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U) return 0;
+            if (c == 0xE0 && c1 < 0xA0) return 0;
+            if (c == 0xED && c1 >= 0xA0) return 0; /* surrogates */
+            i += 3;
+        } else if ((c & 0xF8U) == 0xF0U) {
+            if (i + 3 >= len || c > 0xF4) return 0;
+            unsigned char c1 = (unsigned char)s[i + 1];
+            unsigned char c2 = (unsigned char)s[i + 2];
+            unsigned char c3 = (unsigned char)s[i + 3];
+            if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U || (c3 & 0xC0U) != 0x80U) return 0;
+            if (c == 0xF0 && c1 < 0x90) return 0;
+            if (c == 0xF4 && c1 >= 0x90) return 0;
+            i += 4;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_utf8_console_writer(void) {
+    char dir[MAX_PATH];
+    ASSERT_TRUE(make_temp_dir(dir, sizeof(dir), "u8out") == 0, "make_temp_dir failed");
+    char fpath[512];
+    snprintf(fpath, sizeof(fpath), "%s\\out.txt", dir);
+    wchar_t *wf = am_utf8_to_wide(fpath);
+    ASSERT_TRUE(wf != NULL, "wide path");
+    FILE *fp = _wfopen(wf, L"wb");
+    ASSERT_TRUE(fp != NULL, "open temp output file");
+
+    /* Write > 5000 bytes of 3-byte Chinese UTF-8 across the 4096-byte chunk boundary. */
+    const char *unit = "\xe4\xb8\xad\xe6\x96\x87\xe6\xb5\x8b\xe8\xaf\x95"; /* 中文测试 (12 bytes) */
+    size_t reps = 450;
+    size_t total_len = reps * 12;
+    char *big = (char *)malloc(total_len + 1);
+    ASSERT_TRUE(big != NULL, "alloc big utf8");
+    for (size_t i = 0; i < reps; i++) {
+        memcpy(big + i * 12, unit, 12);
+    }
+    big[total_len] = '\0';
+    am_write_utf8(fp, big, total_len);
+    fclose(fp);
+
+    FILE *rfp = _wfopen(wf, L"rb");
+    ASSERT_TRUE(rfp != NULL, "reopen temp output file");
+    char *readback = (char *)malloc(total_len + 1);
+    ASSERT_TRUE(readback != NULL, "alloc readback");
+    size_t got = fread(readback, 1, total_len, rfp);
+    fclose(rfp);
+    free(wf);
+    ASSERT_EQ_I64((int64_t)got, (int64_t)total_len, "utf8 write byte count");
+    ASSERT_TRUE(memcmp(readback, big, total_len) == 0, "utf8 write roundtrip exact match");
+    ASSERT_TRUE(is_valid_utf8_bytes(readback, got), "utf8 write valid bytes");
+
+    free(readback);
+    free(big);
+    rm_tree(dir);
+}
+
 static void test_cli_smoke(void) {
     if (!g_exe_path) return;
     char dir[MAX_PATH];
@@ -585,14 +1142,30 @@ static void test_cli_smoke(void) {
     char args[1024];
     char out[8192];
 
+    /* Verify bilingual help and text diagnose outputs are valid UTF-8 with both Chinese & English. */
+    ASSERT_EQ_I64(run_exe_capture("--help", out, sizeof(out)), 0, "cli --help");
+    ASSERT_TRUE(is_valid_utf8_bytes(out, strlen(out)), "--help must be valid UTF-8");
+    ASSERT_TRUE(strstr(out, "\xe7\x94\xa8\xe6\xb3\x95 / Usage:") != NULL, "--help bilingual usage");
+
+    snprintf(args, sizeof(args), "diagnose --db \"%s\" --no-network", db);
+    ASSERT_EQ_I64(run_exe_capture(args, out, sizeof(out)), 0, "cli diagnose text");
+    ASSERT_TRUE(is_valid_utf8_bytes(out, strlen(out)), "diagnose text must be valid UTF-8");
+    ASSERT_TRUE(strstr(out, "\xe6\x95\xb0\xe6\x8d\xae\xe5\xba\x93 / Database") != NULL, "diagnose text bilingual database label");
+    ASSERT_TRUE(strstr(out, "[\xe8\xaf\x8a\xe6\x96\xad\xe6\x80\xbb\xe7\xbb\x93 / Summary]") != NULL, "diagnose text bilingual summary");
+
     snprintf(args, sizeof(args), "diagnose --db \"%s\" --no-network --json", db);
     ASSERT_EQ_I64(run_exe_capture(args, out, sizeof(out)), 0, "cli diagnose");
     ASSERT_TRUE(strstr(out, "\"ref_error\": 2") != NULL, "diagnose JSON ref_error");
     ASSERT_TRUE(strstr(out, "\"orphan_dead\": 2") != NULL, "diagnose JSON orphan_dead");
     ASSERT_TRUE(strstr(out, "\"needs_repair\": true") != NULL, "diagnose JSON needs_repair");
     ASSERT_TRUE(strstr(out, "\"integrity_check\": \"ok\"") != NULL, "diagnose JSON integrity");
+    ASSERT_TRUE(strstr(out, "\"missing_cloud_artwork\"") != NULL, "diagnose JSON missing_cloud_artwork");
 
-    snprintf(args, sizeof(args), "--db \"%s\" --dry-run", db);
+    snprintf(args, sizeof(args), "missing --db \"%s\" --json", db);
+    ASSERT_EQ_I64(run_exe_capture(args, out, sizeof(out)), 0, "cli missing --json");
+    ASSERT_TRUE(strstr(out, "\"available\": false") != NULL, "missing JSON reports unavailable when no Library.musicdb");
+
+    snprintf(args, sizeof(args), "--db \"%s\" --dry-run --no-musicdb", db);
     ASSERT_EQ_I64(run_exe_capture(args, out, sizeof(out)), 0, "cli dry-run");
 
     AmLibraryStats st;
@@ -600,9 +1173,9 @@ static void test_cli_smoke(void) {
     ASSERT_TRUE(am_db_query_stats(db, 0, 5000, &st, err, sizeof(err)) == 0, err);
     ASSERT_EQ_I64(st.ref_error, 2, "dry-run must not mutate DB");
 
-    /* --no-clean-orphans unlocks status=5 while keeping dead orphans intact. */
-    snprintf(args, sizeof(args), "repair --db \"%s\" --no-stop --no-launch --no-clean-orphans", db);
-    ASSERT_EQ_I64(run_exe_capture(args, out, sizeof(out)), 0, "cli repair --no-clean-orphans");
+    /* --unlock-only --no-clean-orphans unlocks status=5 while keeping dead orphans intact. */
+    snprintf(args, sizeof(args), "repair --db \"%s\" --unlock-only --no-stop --no-launch --no-clean-orphans --no-musicdb", db);
+    ASSERT_EQ_I64(run_exe_capture(args, out, sizeof(out)), 0, "cli repair --unlock-only --no-clean-orphans");
     ASSERT_TRUE(am_db_query_stats(db, 0, 5000, &st, err, sizeof(err)) == 0, err);
     ASSERT_EQ_I64(st.ref_error, 0, "repair must clear ref_error");
     ASSERT_EQ_I64(st.orphan_in_progress + st.orphan_error, 2, "--no-clean-orphans must preserve orphans");
@@ -643,6 +1216,12 @@ int wmain(int argc, wchar_t **wargv) {
     run_test("wal_mode_backup_repair_restore", test_wal_mode_backup_repair_restore);
     run_test("restore_oldest_and_rollback_safety", test_restore_oldest_and_rollback_safety);
     run_test("recommendations_and_url_sample", test_recommendations_and_url_sample);
+    run_test("url_builder_and_safety", test_url_builder_and_safety);
+    run_test("crypto_and_image_parsers", test_crypto_and_image_parsers);
+    run_test("zlib_inflater", test_zlib_inflater);
+    run_test("fetched_batch_backfill", test_fetched_batch_backfill);
+    run_test("musicdb_audit_and_json_parser", test_musicdb_audit_and_json_parser);
+    run_test("utf8_console_writer", test_utf8_console_writer);
     if (g_exe_path) {
         run_test("cli_smoke", test_cli_smoke);
     }

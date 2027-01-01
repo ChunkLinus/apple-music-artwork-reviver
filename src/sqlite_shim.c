@@ -84,6 +84,8 @@ int am_sqlite_load(AmSqliteApi *api, char *errbuf, size_t errbuf_len) {
     BIND(exec,         "sqlite3_exec");
     BIND(prepare_v2,   "sqlite3_prepare_v2");
     BIND(bind_int,     "sqlite3_bind_int");
+    BIND(bind_text,    "sqlite3_bind_text");
+    BIND(reset,        "sqlite3_reset");
     BIND(step,         "sqlite3_step");
     BIND(column_int,   "sqlite3_column_int");
     BIND(column_int64, "sqlite3_column_int64");

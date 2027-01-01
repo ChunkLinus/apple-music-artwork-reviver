@@ -8,7 +8,9 @@
 
 ### 为什么要改？
 
-当代理工具运行在 **TUN + Fake-IP** 模式时，请求 `is1-ssl.mzstatic.com` 会先拿到一个 `198.18.x.x` 段的**假 IP**。苹果客户端底层网络库会长时间复用连接与 DNS 缓存；如果 `fake-ip-filter` 漏掉了 `+.mzstatic.com`，一旦切换节点、重启内核或高并发拉图波动，旧的假 IP 映射失效就会导致封面请求失败并被永久标记为 `status = 5`。
+当代理工具运行在 **TUN + Fake-IP** 模式时，请求 `is1-ssl.mzstatic.com`、`librarydaap.itunes.apple.com` 或 `itunes.apple.com` 会先拿到一个 `198.18.x.x` 段的**假 IP**。苹果客户端底层网络库会长时间复用连接与 DNS 缓存；如果 `fake-ip-filter` 漏掉了 `+.mzstatic.com` 或 `+.itunes.apple.com`，一旦切换节点、重启内核或高并发拉图波动，旧的假 IP 映射失效就会导致封面请求失败并被永久标记为 `status = 5`。
+
+> **提示**：v2.1 的 `diagnose` 会同时检查 `is1-ssl.mzstatic.com`、`itunes.apple.com` 与 `librarydaap.itunes.apple.com`（云资料库封面 Token 依赖域名），并自动展开 `{w}x{h}` 模板 URL 进行抽检。
 
 ### 怎么改？（Clash Verge Rev 全局扩展脚本示例）
 

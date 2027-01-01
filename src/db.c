@@ -20,6 +20,118 @@ const char *am_location_type_name(int location_type, char *buf, size_t buf_len) 
     return buf;
 }
 
+int am_is_safe_artwork_id(const char *artwork_id) {
+    if (!artwork_id || artwork_id[0] == '\0') {
+        return 0;
+    }
+    size_t len = strlen(artwork_id);
+    if (len >= 120) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)artwork_id[i];
+        int ok = (c >= 'A' && c <= 'Z') ||
+                 (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') ||
+                 c == '-' || c == '_';
+        if (!ok) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+int am_build_artwork_download_url(
+    int location_type,
+    const char *location,
+    char *out_url,
+    size_t out_len
+) {
+    if (!out_url || out_len == 0) {
+        return 0;
+    }
+    out_url[0] = '\0';
+    if (!location || location[0] == '\0') {
+        return 0;
+    }
+
+    if (location_type == AM_LOC_DIRECT_URL) {
+        if (strncmp(location, "https://", 8) != 0 && strncmp(location, "http://", 7) != 0) {
+            return 0;
+        }
+        size_t out_pos = 0;
+        const char *p = location;
+        while (*p != '\0') {
+            const char *rep = NULL;
+            size_t consume = 1;
+            if (strncmp(p, "{w}", 3) == 0) {
+                rep = "600";
+                consume = 3;
+            } else if (strncmp(p, "{h}", 3) == 0) {
+                rep = "600";
+                consume = 3;
+            } else if (strncmp(p, "{f}", 3) == 0) {
+                rep = "jpg";
+                consume = 3;
+            }
+            if (rep) {
+                size_t rlen = strlen(rep);
+                if (out_pos + rlen >= out_len) {
+                    out_url[0] = '\0';
+                    return 0;
+                }
+                memcpy(out_url + out_pos, rep, rlen);
+                out_pos += rlen;
+                p += consume;
+            } else {
+                if (out_pos + 1 >= out_len) {
+                    out_url[0] = '\0';
+                    return 0;
+                }
+                out_url[out_pos++] = *p++;
+            }
+        }
+        out_url[out_pos] = '\0';
+        return 1;
+    }
+
+    if (location_type == AM_LOC_CLOUD_TOKEN) {
+        unsigned char first = (unsigned char)location[0];
+        if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z'))) {
+            return 0;
+        }
+        size_t len = strlen(location);
+        if (len == 0 || location[len - 1] == '/') {
+            return 0;
+        }
+        if (!strchr(location, '/')) {
+            return 0;
+        }
+        if (strstr(location, "://") != NULL || strstr(location, "..") != NULL) {
+            return 0;
+        }
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)location[i];
+            if (c <= 0x20 || c >= 0x7F || c == '?' || c == '#' || c == '\\') {
+                return 0;
+            }
+        }
+        int n = snprintf(
+            out_url,
+            out_len,
+            "https://is1-ssl.mzstatic.com/image/thumb/%s/1200x1200bb.jpg",
+            location
+        );
+        if (n < 0 || (size_t)n >= out_len) {
+            out_url[0] = '\0';
+            return 0;
+        }
+        return 1;
+    }
+
+    return 0;
+}
+
 static int table_has_columns(
     const AmSqliteApi *sq,
     sqlite3 *db,
@@ -941,4 +1053,354 @@ int am_db_repair(
     );
     sq->close(db);
     return pending_rc;
+}
+
+int am_db_list_pending_artwork(
+    const char *db_path,
+    int timeout_ms,
+    AmPendingArtwork **out_items,
+    size_t *out_count,
+    char *errbuf,
+    size_t errbuf_len
+) {
+    if (!db_path || !out_items || !out_count) {
+        snprintf(errbuf, errbuf_len, "Invalid arguments.");
+        return -1;
+    }
+    *out_items = NULL;
+    *out_count = 0;
+
+    const AmSqliteApi *sq = am_sqlite_get(errbuf, errbuf_len);
+    if (!sq) return -1;
+
+    char *uri = am_path_to_file_uri(db_path, 1);
+    if (!uri) {
+        snprintf(errbuf, errbuf_len, "Failed to build file URI for database path.");
+        return -1;
+    }
+
+    sqlite3 *db = NULL;
+    int rc = sq->open_v2(uri, &db, AM_SQLITE_OPEN_READONLY | AM_SQLITE_OPEN_URI, NULL);
+    free(uri);
+    if (rc != AM_SQLITE_OK) {
+        snprintf(errbuf, errbuf_len, "Cannot open artwork.sqlite read-only: %s", db ? sq->errmsg(db) : "error");
+        if (db) sq->close(db);
+        return -1;
+    }
+    sq->busy_timeout(db, timeout_ms > 0 ? timeout_ms : 5000);
+
+    int schema_rc = verify_schema(sq, db, errbuf, errbuf_len);
+    if (schema_rc != 0) {
+        sq->close(db);
+        return schema_rc;
+    }
+
+    const char *sql =
+        "SELECT c.artwork_id, c.size_kind, s.location_type, s.location "
+        "FROM cache_items c "
+        "INNER JOIN artwork_source s ON s.artwork_id = c.artwork_id "
+        "WHERE c.status IN (2, 5) "
+        "  AND EXISTS (SELECT 1 FROM item_to_artwork m WHERE m.artwork_id = c.artwork_id) "
+        "ORDER BY s.location_type ASC, c.artwork_id ASC, c.size_kind ASC";
+
+    sqlite3_stmt *stmt = NULL;
+    if (sq->prepare_v2(db, sql, -1, &stmt, NULL) != AM_SQLITE_OK) {
+        snprintf(errbuf, errbuf_len, "Failed to prepare pending artwork query: %s", sq->errmsg(db));
+        sq->close(db);
+        return -1;
+    }
+
+    size_t cap = 64;
+    size_t count = 0;
+    AmPendingArtwork *arr = (AmPendingArtwork *)malloc(cap * sizeof(AmPendingArtwork));
+    if (!arr) {
+        sq->finalize(stmt);
+        sq->close(db);
+        snprintf(errbuf, errbuf_len, "Out of memory.");
+        return -1;
+    }
+
+    int step_rc = AM_SQLITE_DONE;
+    int oom = 0;
+    for (;;) {
+        step_rc = sq->step(stmt);
+        if (step_rc != AM_SQLITE_ROW) break;
+        if (count == cap) {
+            size_t new_cap = cap * 2;
+            AmPendingArtwork *tmp = (AmPendingArtwork *)realloc(arr, new_cap * sizeof(AmPendingArtwork));
+            if (!tmp) {
+                oom = 1;
+                break;
+            }
+            arr = tmp;
+            cap = new_cap;
+        }
+        AmPendingArtwork *it = &arr[count];
+        memset(it, 0, sizeof(*it));
+        const unsigned char *aid = sq->column_text(stmt, 0);
+        int sk = sq->column_int(stmt, 1);
+        int lt = sq->column_int(stmt, 2);
+        const unsigned char *loc = sq->column_text(stmt, 3);
+        snprintf(it->artwork_id, sizeof(it->artwork_id), "%s", aid ? (const char *)aid : "");
+        it->size_kind = sk;
+        it->location_type = lt;
+        snprintf(it->location, sizeof(it->location), "%s", loc ? (const char *)loc : "");
+        it->can_direct_fetch = am_build_artwork_download_url(
+            it->location_type,
+            it->location,
+            it->resolved_url,
+            sizeof(it->resolved_url)
+        );
+        count++;
+    }
+
+    sq->finalize(stmt);
+    if (oom || step_rc != AM_SQLITE_DONE) {
+        free(arr);
+        if (oom) {
+            snprintf(errbuf, errbuf_len, "Out of memory listing pending artwork.");
+        } else {
+            snprintf(errbuf, errbuf_len, "Error reading pending artwork: %s", sq->errmsg(db));
+        }
+        sq->close(db);
+        return -1;
+    }
+
+    sq->close(db);
+    if (count == 0) {
+        free(arr);
+        arr = NULL;
+    }
+    *out_items = arr;
+    *out_count = count;
+    return 0;
+}
+
+int am_db_apply_fetched_batch(
+    const char *db_path,
+    const AmFetchedUpdate *updates,
+    size_t count,
+    int timeout_ms,
+    int *out_updated,
+    char *errbuf,
+    size_t errbuf_len
+) {
+    if (out_updated) *out_updated = 0;
+    if (!db_path || (count > 0 && !updates)) {
+        snprintf(errbuf, errbuf_len, "Invalid arguments.");
+        return -1;
+    }
+    if (count == 0) {
+        return 0;
+    }
+
+    const AmSqliteApi *sq = am_sqlite_get(errbuf, errbuf_len);
+    if (!sq) return -1;
+
+    sqlite3 *db = NULL;
+    int rc = sq->open_v2(db_path, &db, AM_SQLITE_OPEN_READWRITE, NULL);
+    if (rc != AM_SQLITE_OK) {
+        snprintf(errbuf, errbuf_len, "Cannot open artwork.sqlite for backfill commit: %s", db ? sq->errmsg(db) : "error");
+        if (db) sq->close(db);
+        return -1;
+    }
+    sq->busy_timeout(db, timeout_ms > 0 ? timeout_ms : 10000);
+
+    rc = verify_schema(sq, db, errbuf, errbuf_len);
+    if (rc != 0) {
+        sq->close(db);
+        return rc;
+    }
+
+    char *sql_err = NULL;
+    if (sq->exec(db, "BEGIN IMMEDIATE", NULL, NULL, &sql_err) != AM_SQLITE_OK) {
+        snprintf(errbuf, errbuf_len, "Failed to begin backfill transaction: %s", sql_err ? sql_err : sq->errmsg(db));
+        if (sql_err) sq->free_mem(sql_err);
+        sq->close(db);
+        return -1;
+    }
+
+    const char *sql_upd =
+        "UPDATE cache_items "
+        "SET extension = ?, image_hash = ?, width = ?, height = ?, status = 1 "
+        "WHERE artwork_id = ? AND size_kind = ?";
+    sqlite3_stmt *stmt = NULL;
+    if (sq->prepare_v2(db, sql_upd, -1, &stmt, NULL) != AM_SQLITE_OK) {
+        snprintf(errbuf, errbuf_len, "Failed to prepare backfill UPDATE: %s", sq->errmsg(db));
+        sq->exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sq->close(db);
+        return -1;
+    }
+
+    int updated_total = 0;
+    int failed = 0;
+    for (size_t i = 0; i < count; i++) {
+        const AmFetchedUpdate *u = &updates[i];
+        sq->reset(stmt);
+        if (sq->bind_text(stmt, 1, u->extension, -1, AM_SQLITE_STATIC) != AM_SQLITE_OK ||
+            sq->bind_text(stmt, 2, u->image_hash, -1, AM_SQLITE_STATIC) != AM_SQLITE_OK ||
+            sq->bind_int(stmt, 3, u->width) != AM_SQLITE_OK ||
+            sq->bind_int(stmt, 4, u->height) != AM_SQLITE_OK ||
+            sq->bind_text(stmt, 5, u->artwork_id, -1, AM_SQLITE_STATIC) != AM_SQLITE_OK ||
+            sq->bind_int(stmt, 6, u->size_kind) != AM_SQLITE_OK) {
+            snprintf(errbuf, errbuf_len, "Failed binding backfill UPDATE: %s", sq->errmsg(db));
+            failed = 1;
+            break;
+        }
+        if (sq->step(stmt) != AM_SQLITE_DONE) {
+            snprintf(errbuf, errbuf_len, "Failed executing backfill UPDATE: %s", sq->errmsg(db));
+            failed = 1;
+            break;
+        }
+        updated_total += sq->changes(db);
+    }
+
+    sq->finalize(stmt);
+    if (failed) {
+        sq->exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sq->close(db);
+        return -1;
+    }
+
+    if (sq->exec(db, "COMMIT", NULL, NULL, &sql_err) != AM_SQLITE_OK) {
+        snprintf(errbuf, errbuf_len, "Failed to commit backfill transaction: %s", sql_err ? sql_err : sq->errmsg(db));
+        if (sql_err) sq->free_mem(sql_err);
+        sq->exec(db, "ROLLBACK", NULL, NULL, NULL);
+        sq->close(db);
+        return -1;
+    }
+
+    sq->close(db);
+    if (out_updated) *out_updated = updated_total;
+    return 0;
+}
+
+int am_db_check_integrity(
+    const char *db_path,
+    int timeout_ms,
+    char *out_check,
+    size_t out_len,
+    char *errbuf,
+    size_t errbuf_len
+) {
+    if (!db_path || !out_check || out_len == 0) {
+        snprintf(errbuf, errbuf_len, "Invalid arguments.");
+        return -1;
+    }
+    const AmSqliteApi *sq = am_sqlite_get(errbuf, errbuf_len);
+    if (!sq) return -1;
+
+    char *uri = am_path_to_file_uri(db_path, 1);
+    if (!uri) {
+        snprintf(errbuf, errbuf_len, "Failed to build file URI.");
+        return -1;
+    }
+
+    sqlite3 *db = NULL;
+    int rc = sq->open_v2(uri, &db, AM_SQLITE_OPEN_READONLY | AM_SQLITE_OPEN_URI, NULL);
+    free(uri);
+    if (rc != AM_SQLITE_OK) {
+        snprintf(errbuf, errbuf_len, "Cannot open artwork.sqlite read-only: %s", db ? sq->errmsg(db) : "error");
+        if (db) sq->close(db);
+        return -1;
+    }
+    sq->busy_timeout(db, timeout_ms > 0 ? timeout_ms : 5000);
+    int irc = run_integrity_check(sq, db, out_check, out_len, errbuf, errbuf_len);
+    sq->close(db);
+    return irc;
+}
+
+int am_db_load_mapped_item_ids(
+    const char *db_path,
+    int timeout_ms,
+    int64_t **out_ids,
+    size_t *out_count,
+    char *errbuf,
+    size_t errbuf_len
+) {
+    if (!db_path || !out_ids || !out_count) {
+        snprintf(errbuf, errbuf_len, "Invalid arguments.");
+        return -1;
+    }
+    *out_ids = NULL;
+    *out_count = 0;
+
+    const AmSqliteApi *sq = am_sqlite_get(errbuf, errbuf_len);
+    if (!sq) return -1;
+
+    char *uri = am_path_to_file_uri(db_path, 1);
+    if (!uri) {
+        snprintf(errbuf, errbuf_len, "Failed to build file URI.");
+        return -1;
+    }
+
+    sqlite3 *db = NULL;
+    int rc = sq->open_v2(uri, &db, AM_SQLITE_OPEN_READONLY | AM_SQLITE_OPEN_URI, NULL);
+    free(uri);
+    if (rc != AM_SQLITE_OK) {
+        snprintf(errbuf, errbuf_len, "Cannot open artwork.sqlite read-only: %s", db ? sq->errmsg(db) : "error");
+        if (db) sq->close(db);
+        return -1;
+    }
+    sq->busy_timeout(db, timeout_ms > 0 ? timeout_ms : 5000);
+
+    int schema_rc = verify_schema(sq, db, errbuf, errbuf_len);
+    if (schema_rc != 0) {
+        sq->close(db);
+        return schema_rc;
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "SELECT item_id FROM item_to_artwork ORDER BY item_id ASC";
+    if (sq->prepare_v2(db, sql, -1, &stmt, NULL) != AM_SQLITE_OK) {
+        snprintf(errbuf, errbuf_len, "Failed to query item_to_artwork IDs: %s", sq->errmsg(db));
+        sq->close(db);
+        return -1;
+    }
+
+    size_t cap = 1024;
+    size_t count = 0;
+    int64_t *arr = (int64_t *)malloc(cap * sizeof(int64_t));
+    if (!arr) {
+        sq->finalize(stmt);
+        sq->close(db);
+        snprintf(errbuf, errbuf_len, "Out of memory.");
+        return -1;
+    }
+
+    int step_rc = AM_SQLITE_DONE;
+    int oom = 0;
+    for (;;) {
+        step_rc = sq->step(stmt);
+        if (step_rc != AM_SQLITE_ROW) break;
+        if (count == cap) {
+            size_t new_cap = cap * 2;
+            int64_t *tmp = (int64_t *)realloc(arr, new_cap * sizeof(int64_t));
+            if (!tmp) {
+                oom = 1;
+                break;
+            }
+            arr = tmp;
+            cap = new_cap;
+        }
+        arr[count++] = (int64_t)sq->column_int64(stmt, 0);
+    }
+
+    sq->finalize(stmt);
+    if (oom || step_rc != AM_SQLITE_DONE) {
+        free(arr);
+        if (oom) snprintf(errbuf, errbuf_len, "Out of memory loading mapped item IDs.");
+        else snprintf(errbuf, errbuf_len, "Error reading mapped item IDs: %s", sq->errmsg(db));
+        sq->close(db);
+        return -1;
+    }
+
+    sq->close(db);
+    if (count == 0) {
+        free(arr);
+        arr = NULL;
+    }
+    *out_ids = arr;
+    *out_count = count;
+    return 0;
 }

@@ -82,9 +82,13 @@ static void check_dns_all(AmDiagReport *report) {
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         return;
     }
-    const char *domains[2] = { "is1-ssl.mzstatic.com", "itunes.apple.com" };
-    report->dns_count = 2;
-    for (size_t i = 0; i < 2; i++) {
+    const char *domains[3] = {
+        "is1-ssl.mzstatic.com",
+        "itunes.apple.com",
+        "librarydaap.itunes.apple.com"
+    };
+    report->dns_count = 3;
+    for (size_t i = 0; i < 3; i++) {
         check_single_dns(domains[i], &report->dns_checks[i]);
     }
     WSACleanup();
@@ -242,7 +246,9 @@ void am_build_recommendations(AmDiagReport *report) {
         snprintf(
             report->recommendations[report->rec_count++],
             sizeof(report->recommendations[0]),
-            "Run repair to unlock %lld deadlocked status=5 entries (affecting %lld tracks) without clearing cached images.",
+            "发现 %lld 条死锁封面 (status=5，影响 %lld 首曲目)，请运行 repair 直连恢复或解锁（不会清除已缓存封面）。 / Run repair to recover %lld deadlocked status=5 entries (%lld tracks).",
+            (long long)report->stats.ref_error,
+            (long long)report->stats.affected_tracks_error,
             (long long)report->stats.ref_error,
             (long long)report->stats.affected_tracks_error
         );
@@ -253,7 +259,8 @@ void am_build_recommendations(AmDiagReport *report) {
         snprintf(
             report->recommendations[report->rec_count++],
             sizeof(report->recommendations[0]),
-            "Clean %lld orphaned dead records left behind by deleted tracks to prevent AMPLibraryAgent 'no ref items (status:-50)' loops.",
+            "存在 %lld 条已删曲目遗留的孤儿失败记录，运行 repair 清理可避免后台死循环。 / Clean %lld orphaned dead records left by deleted tracks.",
+            (long long)orphan_dead,
             (long long)orphan_dead
         );
     }
@@ -269,7 +276,19 @@ void am_build_recommendations(AmDiagReport *report) {
         snprintf(
             report->recommendations[report->rec_count++],
             sizeof(report->recommendations[0]),
-            "Fake-IP (198.18.x.x) detected on Apple CDN domain(s). Add '+.mzstatic.com', '+.itunes.apple.com', and '+.music.apple.com' to your proxy fake-ip-filter."
+            "检测到 Apple 域名返回代理 Fake-IP (198.18.x.x)，请将 '+.mzstatic.com'、'+.itunes.apple.com'、'+.music.apple.com' 加入 fake-ip-filter。 / Fake-IP detected; add Apple domains to fake-ip-filter."
+        );
+    }
+
+    if (report->musicdb_checked && report->missing.available && report->missing.album_count > 0 && report->rec_count < AM_MAX_RECS) {
+        snprintf(
+            report->recommendations[report->rec_count++],
+            sizeof(report->recommendations[0]),
+            "%zu 张专辑在 Library.musicdb 中缺少 cloud-artwork-token（版权替换 %d，已下架 %d），运行 'missing' 查看或 'missing --export' 导出封面。 / %zu album(s) lack token in Library.musicdb; run 'missing --export'.",
+            report->missing.album_count,
+            report->missing.catalog_replaced_count,
+            report->missing.delisted_count,
+            report->missing.album_count
         );
     }
 
@@ -277,7 +296,7 @@ void am_build_recommendations(AmDiagReport *report) {
         snprintf(
             report->recommendations[report->rec_count++],
             sizeof(report->recommendations[0]),
-            "Apple Music UWP loopback exemption is off. If you use System Proxy (127.0.0.1), enable loopback exemption via Clash Verge UWP Tool or 'CheckNetIsolation LoopbackExempt -a -n=AppleInc.AppleMusicWin_nzyj5cx40ttqa'."
+            "Apple Music UWP 回环豁免未开启。使用系统代理(127.0.0.1)时请开启回环豁免，或运行 'CheckNetIsolation LoopbackExempt -a -n=AppleInc.AppleMusicWin_nzyj5cx40ttqa'。 / UWP loopback exemption is off."
         );
     }
 
@@ -287,7 +306,8 @@ void am_build_recommendations(AmDiagReport *report) {
         snprintf(
             report->recommendations[report->rec_count++],
             sizeof(report->recommendations[0]),
-            "SQLite integrity check reported '%s'. Back up artwork.sqlite before running repairs.",
+            "SQLite 完整性检查返回 '%s'，修复前请先手动备份 artwork.sqlite。 / SQLite integrity check reported '%s'. Back up before repair.",
+            report->stats.integrity_check,
             report->stats.integrity_check
         );
     }
@@ -298,6 +318,7 @@ int am_run_diagnostics(
     int check_integrity,
     int check_network,
     size_t check_urls_limit,
+    int check_musicdb,
     AmDiagReport *out,
     char *errbuf,
     size_t errbuf_len
@@ -333,13 +354,23 @@ int am_run_diagnostics(
             out->url_probe_count = ucount;
             HINTERNET shared = open_winhttp_session(NULL);
             for (size_t i = 0; i < ucount; i++) {
-                probe_single_url(shared, urls[i], &out->url_probes[i]);
+                char expanded[1280];
+                const char *target_url = urls[i];
+                if (am_build_artwork_download_url(AM_LOC_DIRECT_URL, urls[i], expanded, sizeof(expanded))) {
+                    target_url = expanded;
+                }
+                probe_single_url(shared, target_url, &out->url_probes[i]);
             }
             if (shared) {
                 WinHttpCloseHandle(shared);
             }
             am_db_free_url_list(urls, ucount);
         }
+    }
+
+    if (check_musicdb) {
+        out->musicdb_checked = 1;
+        am_musicdb_scan_missing(db_path, 5000, &out->missing);
     }
 
     am_build_recommendations(out);
@@ -351,4 +382,5 @@ void am_diag_free(AmDiagReport *report) {
     free(report->url_probes);
     report->url_probes = NULL;
     report->url_probe_count = 0;
+    am_missing_report_free(&report->missing);
 }

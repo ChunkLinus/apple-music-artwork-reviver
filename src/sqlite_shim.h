@@ -19,6 +19,8 @@ typedef struct sqlite3_stmt sqlite3_stmt;
 #define AM_SQLITE_OPEN_CREATE     0x00000004
 #define AM_SQLITE_OPEN_URI        0x00000040
 
+#define AM_SQLITE_STATIC          ((void (*)(void *))0)
+
 #if defined(_WIN32) && !defined(_WIN64)
 #define AM_SQLITE_CALL __stdcall
 #else
@@ -45,6 +47,14 @@ typedef struct AmSqliteApi {
         const char **pzTail
     );
     int (AM_SQLITE_CALL *bind_int)(sqlite3_stmt *stmt, int idx, int val);
+    int (AM_SQLITE_CALL *bind_text)(
+        sqlite3_stmt *stmt,
+        int idx,
+        const char *val,
+        int nBytes,
+        void (*destructor)(void *)
+    );
+    int (AM_SQLITE_CALL *reset)(sqlite3_stmt *stmt);
     int (AM_SQLITE_CALL *step)(sqlite3_stmt *stmt);
     int (AM_SQLITE_CALL *column_int)(sqlite3_stmt *stmt, int iCol);
     long long (AM_SQLITE_CALL *column_int64)(sqlite3_stmt *stmt, int iCol);

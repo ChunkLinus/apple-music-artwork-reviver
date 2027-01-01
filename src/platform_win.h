@@ -3,13 +3,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define AM_VERSION              "2.0.0-c"
-#define AM_VERSION_W            L"2.0.0-c"
+#define AM_VERSION              "2.1.0-c"
+#define AM_VERSION_W            L"2.1.0-c"
 #define AM_DEFAULT_PACKAGE_NAME "AppleInc.AppleMusicWin"
 #define AM_DEFAULT_AUMID        "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"
 
@@ -17,11 +18,47 @@ extern "C" {
 wchar_t *am_utf8_to_wide(const char *utf8);
 char *am_wide_to_utf8(const wchar_t *wide);
 
+#if defined(__MINGW32__) && defined(__MINGW_PRINTF_FORMAT)
+#define AM_PRINTF_FMT(fmt_idx, arg_idx) __attribute__((format(__MINGW_PRINTF_FORMAT, fmt_idx, arg_idx)))
+#elif defined(__GNUC__) || defined(__clang__)
+#define AM_PRINTF_FMT(fmt_idx, arg_idx) __attribute__((format(printf, fmt_idx, arg_idx)))
+#else
+#define AM_PRINTF_FMT(fmt_idx, arg_idx)
+#endif
+
+/* Safe UTF-8 console output: uses WriteConsoleW on real Windows consoles
+ * (immune to legacy conhost codepage splitting) and raw UTF-8 on pipes/files. */
+void am_write_utf8(FILE *stream, const char *utf8, size_t len);
+void am_puts(const char *utf8);
+void am_printf(const char *fmt, ...) AM_PRINTF_FMT(1, 2);
+void am_eprintf(const char *fmt, ...) AM_PRINTF_FMT(1, 2);
+
 /* Locate default Apple Music artwork.sqlite path (UTF-8, caller frees). */
 char *am_find_default_db_path(void);
 
 /* Derive artwork/ folder path adjacent to artwork.sqlite (UTF-8, caller frees). */
 char *am_derive_artwork_dir(const char *db_path_utf8);
+
+/* Derive Library.musicdb path adjacent to artwork.sqlite (UTF-8, caller frees). */
+char *am_derive_musicdb_path(const char *db_path_utf8);
+
+/* Derive default MissingArtwork export directory (UTF-8, caller frees). */
+char *am_derive_default_export_dir(const char *db_path_utf8);
+
+/* Ensure a directory exists (creates single directory or returns 0 if already exists). */
+int am_ensure_dir(const char *dir_utf8);
+
+/* Atomically write bytes to path via temp file + MoveFileExW replace. Returns 0 on success. */
+int am_write_file_atomic(const char *path_utf8, const uint8_t *data, size_t len);
+
+/* Compute uppercase SHA-256 hex digest using Windows CNG (bcrypt.dll). Returns 0 on success. */
+int am_sha256_hex_upper(const uint8_t *data, size_t len, char out_hex[65]);
+
+/* Decrypt len bytes (multiple of 16) with AES-128-ECB using Windows CNG (no padding). Returns 0 on success. */
+int am_aes128_ecb_decrypt(const uint8_t key[16], const uint8_t *in, uint8_t *out, size_t len);
+
+/* Sanitize a UTF-8 filename component for Windows (strips illegal chars, reserved names, splits cleanly). */
+void am_sanitize_filename(const char *in_utf8, char *out_utf8, size_t out_len);
 
 /* Return 1 if file exists and is not a directory, 0 otherwise. */
 int am_file_exists(const char *path_utf8);

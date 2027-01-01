@@ -2,12 +2,14 @@
 #include "platform_win.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -190,6 +192,414 @@ char *am_derive_artwork_dir(const char *db_path_utf8) {
     memcpy(out, db_path_utf8, dir_len);
     strcpy(out + dir_len, leaf);
     return out;
+}
+
+static int ends_with_ci(const char *s, size_t s_len, const char *suffix) {
+    size_t x_len = strlen(suffix);
+    if (x_len > s_len) {
+        return 0;
+    }
+    for (size_t i = 0; i < x_len; i++) {
+        if (tolower((unsigned char)s[s_len - x_len + i]) != tolower((unsigned char)suffix[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+char *am_derive_musicdb_path(const char *db_path_utf8) {
+    if (!db_path_utf8) {
+        return NULL;
+    }
+    const char *slash1 = strrchr(db_path_utf8, '\\');
+    const char *slash2 = strrchr(db_path_utf8, '/');
+    const char *sep = slash1 > slash2 ? slash1 : slash2;
+    const char *leaf = "Library.musicdb";
+    if (!sep) {
+        return dup_str(leaf);
+    }
+    size_t dir_len = (size_t)(sep - db_path_utf8);
+    char *out = (char *)malloc(dir_len + 1 + strlen(leaf) + 1);
+    if (!out) {
+        return NULL;
+    }
+    memcpy(out, db_path_utf8, dir_len);
+    out[dir_len] = '\\';
+    strcpy(out + dir_len + 1, leaf);
+    return out;
+}
+
+char *am_derive_default_export_dir(const char *db_path_utf8) {
+    if (!db_path_utf8) {
+        return dup_str("MissingArtwork");
+    }
+    const char *slash1 = strrchr(db_path_utf8, '\\');
+    const char *slash2 = strrchr(db_path_utf8, '/');
+    const char *sep = slash1 > slash2 ? slash1 : slash2;
+    const char *leaf = "MissingArtwork";
+    if (!sep) {
+        return dup_str(leaf);
+    }
+    size_t dir_len = (size_t)(sep - db_path_utf8);
+    if (ends_with_ci(db_path_utf8, dir_len, ".musiclibrary")) {
+        size_t parent_len = dir_len;
+        while (parent_len > 0 && db_path_utf8[parent_len - 1] != '\\' && db_path_utf8[parent_len - 1] != '/') {
+            parent_len--;
+        }
+        if (parent_len > 0) {
+            dir_len = parent_len - 1;
+        }
+    }
+    char *out = (char *)malloc(dir_len + 1 + strlen(leaf) + 1);
+    if (!out) {
+        return NULL;
+    }
+    memcpy(out, db_path_utf8, dir_len);
+    out[dir_len] = '\\';
+    strcpy(out + dir_len + 1, leaf);
+    return out;
+}
+
+int am_ensure_dir(const char *dir_utf8) {
+    if (!dir_utf8 || dir_utf8[0] == '\0') {
+        return -1;
+    }
+    wchar_t *wdir = am_utf8_to_wide(dir_utf8);
+    if (!wdir) {
+        return -1;
+    }
+    DWORD attrs = GetFileAttributesW(wdir);
+    if (attrs != INVALID_FILE_ATTRIBUTES) {
+        int is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        free(wdir);
+        return is_dir ? 0 : -1;
+    }
+    if (CreateDirectoryW(wdir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) {
+        free(wdir);
+        return 0;
+    }
+    /* Create missing intermediate parent directories if needed. */
+    size_t len = wcslen(wdir);
+    for (size_t i = 0; i < len; i++) {
+        if (wdir[i] == L'\\' || wdir[i] == L'/') {
+            if (i == 0 || (i == 2 && wdir[1] == L':')) {
+                continue;
+            }
+            wchar_t saved = wdir[i];
+            wdir[i] = L'\0';
+            if (GetFileAttributesW(wdir) == INVALID_FILE_ATTRIBUTES) {
+                CreateDirectoryW(wdir, NULL);
+            }
+            wdir[i] = saved;
+        }
+    }
+    BOOL ok = CreateDirectoryW(wdir, NULL);
+    DWORD err = GetLastError();
+    free(wdir);
+    return (ok || err == ERROR_ALREADY_EXISTS) ? 0 : -1;
+}
+
+int am_write_file_atomic(const char *path_utf8, const uint8_t *data, size_t len) {
+    if (!path_utf8 || (len > 0 && !data)) {
+        return -1;
+    }
+    char tmp_path[1152];
+    int n = snprintf(
+        tmp_path,
+        sizeof(tmp_path),
+        "%s.tmp.%lu.%lu",
+        path_utf8,
+        (unsigned long)GetCurrentProcessId(),
+        (unsigned long)GetCurrentThreadId()
+    );
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+        return -1;
+    }
+
+    wchar_t *wdst = am_utf8_to_wide(path_utf8);
+    wchar_t *wtmp = am_utf8_to_wide(tmp_path);
+    if (!wdst || !wtmp) {
+        free(wdst);
+        free(wtmp);
+        return -1;
+    }
+
+    HANDLE hFile = CreateFileW(
+        wtmp,
+        GENERIC_WRITE,
+        0,
+        NULL,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (hFile == INVALID_HANDLE_VALUE) {
+        free(wdst);
+        free(wtmp);
+        return -1;
+    }
+
+    int ok = 1;
+    size_t off = 0;
+    while (off < len) {
+        size_t rem = len - off;
+        DWORD chunk = (rem > (size_t)(16U * 1024U * 1024U)) ? (DWORD)(16U * 1024U * 1024U) : (DWORD)rem;
+        DWORD written = 0;
+        if (!WriteFile(hFile, data + off, chunk, &written, NULL) || written == 0) {
+            ok = 0;
+            break;
+        }
+        off += (size_t)written;
+    }
+    if (ok && !FlushFileBuffers(hFile)) {
+        ok = 0;
+    }
+    CloseHandle(hFile);
+
+    if (ok) {
+        if (!MoveFileExW(wtmp, wdst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            ok = 0;
+        }
+    }
+    if (!ok) {
+        DeleteFileW(wtmp);
+    }
+
+    free(wdst);
+    free(wtmp);
+    return ok ? 0 : -1;
+}
+
+int am_sha256_hex_upper(const uint8_t *data, size_t len, char out_hex[65]) {
+    if (!out_hex || (len > 0 && !data)) {
+        return -1;
+    }
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_HASH_HANDLE hHash = NULL;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_SHA256_ALGORITHM, NULL, 0);
+    if (st < 0) {
+        return -1;
+    }
+    st = BCryptCreateHash(hAlg, &hHash, NULL, 0, NULL, 0, 0);
+    if (st < 0) {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return -1;
+    }
+
+    size_t off = 0;
+    while (off < len) {
+        size_t rem = len - off;
+        ULONG chunk = (rem > (size_t)0x40000000UL) ? (ULONG)0x40000000UL : (ULONG)rem;
+        st = BCryptHashData(hHash, (PUCHAR)(uintptr_t)(data + off), chunk, 0);
+        if (st < 0) {
+            break;
+        }
+        off += (size_t)chunk;
+    }
+
+    UCHAR digest[32];
+    if (st >= 0) {
+        st = BCryptFinishHash(hHash, digest, (ULONG)sizeof(digest), 0);
+    }
+    BCryptDestroyHash(hHash);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    if (st < 0) {
+        return -1;
+    }
+
+    static const char hex[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < 32; i++) {
+        out_hex[i * 2] = hex[(digest[i] >> 4) & 0x0F];
+        out_hex[i * 2 + 1] = hex[digest[i] & 0x0F];
+    }
+    out_hex[64] = '\0';
+    return 0;
+}
+
+int am_aes128_ecb_decrypt(const uint8_t key[16], const uint8_t *in, uint8_t *out, size_t len) {
+    if (!key || !in || !out || (len % 16) != 0) {
+        return -1;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    BCRYPT_ALG_HANDLE hAlg = NULL;
+    BCRYPT_KEY_HANDLE hKey = NULL;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_AES_ALGORITHM, NULL, 0);
+    if (st < 0) {
+        return -1;
+    }
+    st = BCryptSetProperty(
+        hAlg,
+        BCRYPT_CHAINING_MODE,
+        (PUCHAR)(uintptr_t)BCRYPT_CHAIN_MODE_ECB,
+        (ULONG)sizeof(BCRYPT_CHAIN_MODE_ECB),
+        0
+    );
+    if (st < 0) {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return -1;
+    }
+    st = BCryptGenerateSymmetricKey(hAlg, &hKey, NULL, 0, (PUCHAR)(uintptr_t)key, 16, 0);
+    if (st < 0) {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return -1;
+    }
+
+    size_t off = 0;
+    while (off < len) {
+        size_t rem = len - off;
+        ULONG chunk = (rem > (size_t)0x7FFFFFE0UL) ? (ULONG)0x7FFFFFE0UL : (ULONG)rem;
+        ULONG out_bytes = 0;
+        st = BCryptDecrypt(
+            hKey,
+            (PUCHAR)(uintptr_t)(in + off),
+            chunk,
+            NULL,
+            NULL,
+            0,
+            out + off,
+            chunk,
+            &out_bytes,
+            0
+        );
+        if (st < 0 || out_bytes != chunk) {
+            st = -1;
+            break;
+        }
+        off += (size_t)chunk;
+    }
+
+    BCryptDestroyKey(hKey);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return (st >= 0) ? 0 : -1;
+}
+
+static int is_windows_reserved_name(const char *s) {
+    if (!s || s[0] == '\0') {
+        return 0;
+    }
+    size_t stem_len = 0;
+    while (s[stem_len] != '\0' && s[stem_len] != '.') {
+        stem_len++;
+    }
+    if (stem_len < 3 || stem_len > 4) {
+        return 0;
+    }
+    char upper[8];
+    for (size_t i = 0; i < stem_len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 0x80) {
+            return 0;
+        }
+        upper[i] = (char)toupper(c);
+    }
+    upper[stem_len] = '\0';
+    static const char *const kReserved[] = {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+    for (size_t i = 0; i < sizeof(kReserved) / sizeof(kReserved[0]); i++) {
+        if (strcmp(upper, kReserved[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t utf8_char_len(unsigned char lead) {
+    if (lead < 0x80) return 1;
+    if ((lead & 0xE0) == 0xC0) return 2;
+    if ((lead & 0xF0) == 0xE0) return 3;
+    if ((lead & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+
+void am_sanitize_filename(const char *in_utf8, char *out_utf8, size_t out_len) {
+    if (!out_utf8 || out_len == 0) {
+        return;
+    }
+    if (out_len == 1) {
+        out_utf8[0] = '\0';
+        return;
+    }
+    if (!in_utf8 || in_utf8[0] == '\0') {
+        snprintf(out_utf8, out_len, "untitled");
+        return;
+    }
+
+    size_t max_chars = out_len - 1;
+    size_t pos = 0;
+    const unsigned char *p = (const unsigned char *)in_utf8;
+    while (*p != '\0') {
+        size_t clen = utf8_char_len(*p);
+        if (clen == 1) {
+            unsigned char c = *p;
+            if (c < 0x20 || c == '<' || c == '>' || c == ':' || c == '"' ||
+                c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
+                c = '_';
+            }
+            if (pos + 1 > max_chars) {
+                break;
+            }
+            out_utf8[pos++] = (char)c;
+            p++;
+        } else {
+            int valid = 1;
+            for (size_t k = 1; k < clen; k++) {
+                if ((p[k] & 0xC0) != 0x80) {
+                    valid = 0;
+                    break;
+                }
+            }
+            if (!valid) {
+                if (pos + 1 > max_chars) {
+                    break;
+                }
+                out_utf8[pos++] = '_';
+                p++;
+                continue;
+            }
+            if (pos + clen > max_chars) {
+                break;
+            }
+            memcpy(out_utf8 + pos, p, clen);
+            pos += clen;
+            p += clen;
+        }
+    }
+    out_utf8[pos] = '\0';
+
+    /* Trim leading spaces. */
+    size_t start = 0;
+    while (start < pos && out_utf8[start] == ' ') {
+        start++;
+    }
+    if (start > 0) {
+        memmove(out_utf8, out_utf8 + start, pos - start + 1);
+        pos -= start;
+    }
+
+    /* Trim trailing spaces and dots (Windows forbids trailing dots/spaces). */
+    while (pos > 0 && (out_utf8[pos - 1] == ' ' || out_utf8[pos - 1] == '.')) {
+        pos--;
+    }
+    out_utf8[pos] = '\0';
+
+    if (pos == 0) {
+        snprintf(out_utf8, out_len, "untitled");
+        return;
+    }
+
+    if (is_windows_reserved_name(out_utf8)) {
+        if (pos + 1 <= max_chars) {
+            memmove(out_utf8 + 1, out_utf8, pos + 1);
+            out_utf8[0] = '_';
+        } else {
+            out_utf8[0] = '_';
+        }
+    }
 }
 
 int am_file_exists(const char *path_utf8) {
@@ -931,4 +1341,124 @@ char *am_path_to_file_uri(const char *path_utf8, int readonly) {
 
     free(abs_utf8);
     return uri;
+}
+
+void am_write_utf8(FILE *stream, const char *utf8, size_t len) {
+    if (!stream || !utf8 || len == 0) {
+        return;
+    }
+    if (stream == stdout || stream == stderr) {
+        DWORD std_id = (stream == stderr) ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE;
+        HANDLE h = GetStdHandle(std_id);
+        DWORD mode = 0;
+        if (h != NULL && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) {
+            fflush(stream);
+            size_t off = 0;
+            while (off < len) {
+                size_t chunk = len - off;
+                if (chunk > 4096) {
+                    chunk = 4096;
+                    /* Never split a UTF-8 multi-byte sequence across chunks. */
+                    while (chunk > 1 && (((unsigned char)utf8[off + chunk]) & 0xC0U) == 0x80U) {
+                        chunk--;
+                    }
+                }
+                wchar_t wstack[4096];
+                int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8 + off, (int)chunk, NULL, 0);
+                if (wlen <= 0) {
+                    fwrite(utf8 + off, 1, chunk, stream);
+                    fflush(stream);
+                    off += chunk;
+                    continue;
+                }
+                wchar_t *wbuf = wstack;
+                if ((size_t)wlen > sizeof(wstack) / sizeof(wstack[0])) {
+                    wbuf = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+                    if (!wbuf) {
+                        fwrite(utf8 + off, 1, chunk, stream);
+                        fflush(stream);
+                        off += chunk;
+                        continue;
+                    }
+                }
+                int conv = MultiByteToWideChar(CP_UTF8, 0, utf8 + off, (int)chunk, wbuf, wlen);
+                int wrote_ok = 0;
+                if (conv > 0) {
+                    DWORD written = 0;
+                    wrote_ok = WriteConsoleW(h, wbuf, (DWORD)conv, &written, NULL) ? 1 : 0;
+                }
+                if (wbuf != wstack) {
+                    free(wbuf);
+                }
+                if (!wrote_ok) {
+                    fwrite(utf8 + off, 1, chunk, stream);
+                    fflush(stream);
+                }
+                off += chunk;
+            }
+            return;
+        }
+    }
+    fwrite(utf8, 1, len, stream);
+}
+
+static void am_vprintf(FILE *stream, const char *fmt, va_list ap) {
+    if (!stream || !fmt) {
+        return;
+    }
+    char stack_buf[2048];
+    va_list ap_copy;
+    va_copy(ap_copy, ap);
+    int n = vsnprintf(stack_buf, sizeof(stack_buf), fmt, ap);
+    if (n < 0) {
+        va_end(ap_copy);
+        return;
+    }
+    if ((size_t)n < sizeof(stack_buf)) {
+        va_end(ap_copy);
+        am_write_utf8(stream, stack_buf, (size_t)n);
+        return;
+    }
+    size_t need = (size_t)n + 1;
+    char *heap_buf = (char *)malloc(need);
+    if (!heap_buf) {
+        va_end(ap_copy);
+        size_t safe_len = sizeof(stack_buf) - 1;
+        while (safe_len > 0 && (((unsigned char)stack_buf[safe_len - 1]) & 0xC0U) == 0x80U) {
+            safe_len--;
+        }
+        if (safe_len > 0 && (((unsigned char)stack_buf[safe_len - 1]) & 0xC0U) == 0xC0U) {
+            safe_len--;
+        }
+        am_write_utf8(stream, stack_buf, safe_len);
+        return;
+    }
+    int n2 = vsnprintf(heap_buf, need, fmt, ap_copy);
+    va_end(ap_copy);
+    if (n2 > 0) {
+        am_write_utf8(stream, heap_buf, (size_t)n2);
+    }
+    free(heap_buf);
+}
+
+void am_puts(const char *utf8) {
+    if (!utf8) {
+        return;
+    }
+    am_write_utf8(stdout, utf8, strlen(utf8));
+    am_write_utf8(stdout, "\n", 1);
+}
+
+void am_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    am_vprintf(stdout, fmt, ap);
+    va_end(ap);
+}
+
+void am_eprintf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    am_vprintf(stderr, fmt, ap);
+    va_end(ap);
 }

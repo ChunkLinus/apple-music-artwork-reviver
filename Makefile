@@ -1,12 +1,12 @@
 ifeq ($(origin CC),default)
 CC := gcc
 endif
-CFLAGS  := -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Isrc -municode
+CFLAGS  := -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -finput-charset=UTF-8 -fexec-charset=UTF-8 -Isrc -municode
 LDFLAGS := -static -s -municode
-LIBS    := -lws2_32 -lwinhttp -lshell32 -luser32 -lole32
+LIBS    := -lws2_32 -lwinhttp -lshell32 -luser32 -lole32 -lbcrypt
 
 BUILD   := build
-CORE    := src/sqlite_shim.c src/platform_win.c src/db.c src/diagnostics.c
+CORE    := src/sqlite_shim.c src/platform_win.c src/db.c src/inflate.c src/fetcher.c src/musicdb.c src/diagnostics.c
 APP     := $(BUILD)/am-artwork-reviver.exe
 TESTS   := $(BUILD)/test_am_artwork_reviver.exe
 

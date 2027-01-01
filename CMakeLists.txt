@@ -12,15 +12,18 @@ set(CORE_SOURCES
     src/sqlite_shim.c
     src/platform_win.c
     src/db.c
+    src/inflate.c
+    src/fetcher.c
+    src/musicdb.c
     src/diagnostics.c
 )
 
 add_library(am_core STATIC ${CORE_SOURCES})
 target_include_directories(am_core PUBLIC src)
-target_link_libraries(am_core PUBLIC ws2_32 winhttp shell32 user32 ole32)
+target_link_libraries(am_core PUBLIC ws2_32 winhttp shell32 user32 ole32 bcrypt)
 
 if(MINGW)
-    target_compile_options(am_core PRIVATE -Wall -Wextra -Wpedantic -Werror -municode)
+    target_compile_options(am_core PRIVATE -Wall -Wextra -Wpedantic -Werror -finput-charset=UTF-8 -fexec-charset=UTF-8 -municode)
     target_link_options(am_core PUBLIC -municode)
 elseif(MSVC)
     target_compile_options(am_core PRIVATE /W4 /WX /utf-8)
@@ -30,7 +33,7 @@ endif()
 add_executable(am-artwork-reviver src/main.c)
 target_link_libraries(am-artwork-reviver PRIVATE am_core)
 if(MINGW)
-    target_compile_options(am-artwork-reviver PRIVATE -Wall -Wextra -Wpedantic -Werror -municode)
+    target_compile_options(am-artwork-reviver PRIVATE -Wall -Wextra -Wpedantic -Werror -finput-charset=UTF-8 -fexec-charset=UTF-8 -municode)
     target_link_options(am-artwork-reviver PRIVATE -static -s -municode)
 elseif(MSVC)
     target_compile_options(am-artwork-reviver PRIVATE /W4 /WX /utf-8)
@@ -41,7 +44,7 @@ enable_testing()
 add_executable(test_am_artwork_reviver tests/test_main.c)
 target_link_libraries(test_am_artwork_reviver PRIVATE am_core)
 if(MINGW)
-    target_compile_options(test_am_artwork_reviver PRIVATE -Wall -Wextra -Wpedantic -Werror -municode)
+    target_compile_options(test_am_artwork_reviver PRIVATE -Wall -Wextra -Wpedantic -Werror -finput-charset=UTF-8 -fexec-charset=UTF-8 -municode)
     target_link_options(test_am_artwork_reviver PRIVATE -static -municode)
 elseif(MSVC)
     target_compile_options(test_am_artwork_reviver PRIVATE /W4 /WX /utf-8)
